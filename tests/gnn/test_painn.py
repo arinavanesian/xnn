@@ -445,7 +445,7 @@ def test_isolated_atoms_have_finite_gradients():
     g = structure_to_graph({"pos": [[0.0, 0.0, 0.0], [20.0, 0.0, 0.0]],
                             "atomic_numbers": [8, 1]}, 5.0)
     out = model(g)
-    loss = out["energy"].sum() + out["dipole"].sum() + out["polarizability"].sum()
+    loss = out["energy"].sum() + out["dipole"].sum() + out["polarizability"].sum() + (out["forces"] ** 2).sum()
     loss.backward()
     assert torch.isfinite(out["forces"]).all()
     assert all(torch.isfinite(p.grad).all() for p in model.parameters() if p.grad is not None)

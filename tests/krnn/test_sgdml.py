@@ -12,11 +12,12 @@ import torch
 from xnn.common.config import from_dict
 from xnn.common.data import collate, structure_to_graph
 from xnn.common.models import ForceStressOutput, build_model
+from xnn.common.models.ops import safe_norm
 from xnn.krnn.common import permutations as P
 from xnn.krnn.common.sgdml_fit import fit_sgdml, force_rmse, kernel_matrix
 from xnn.krnn.common.sgdml_io import load_sgdml_model
 from xnn.krnn.featurizers import InverseDistances
-from xnn.krnn.kernels import Matern, safe_norm
+from xnn.krnn.kernels import Matern
 from xnn.krnn.models import GDML, SGDML
 
 HERE = Path(__file__).parent

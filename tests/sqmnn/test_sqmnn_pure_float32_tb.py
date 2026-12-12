@@ -509,4 +509,5 @@ def test_tight_binding_float32_on_a_gpu(skset, use_fast):
         _check_float32(out)
         tol = k * EPS * abs(float(ref["energy"]))
         assert abs(float(out["energy"]) - float(ref["energy"])) < tol
-        assert float((out["forces"].double().cpu() - ref["forces"]).abs().max()) < (force_tol or tol)
+        # as in test_xtb_runs_in_float32: the forces sum many terms of either sign
+        assert float((out["forces"].double().cpu() - ref["forces"]).abs().max()) < (force_tol or 2.0 * tol)

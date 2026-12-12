@@ -40,3 +40,19 @@ def test_triplets_of_an_empty_graph():
     """A graph without atoms has no triplets."""
     first, second, center = ops.build_triplets(torch.zeros(2, 0, dtype=torch.long), 0)
     assert first.numel() == second.numel() == center.numel() == 0 and first.dtype == torch.long
+
+
+def test_safe_norm_is_the_norm_with_finite_derivatives_at_zero():
+    """safe_norm equals the norm away from zero and has zero first and second derivatives at the origin."""
+    x = torch.tensor([[[0.0, 1.0], [0.0, -2.0], [0.0, 2.0]]], dtype=torch.float64, requires_grad=True)
+    n = ops.safe_norm(x, dim=1)
+    assert torch.allclose(n, torch.linalg.norm(x.detach(), dim=1), rtol=1e-15, atol=0.0)
+    g = torch.autograd.grad(n.sum(), x, create_graph=True)[0]
+    assert torch.equal(g[..., 0], torch.zeros_like(g[..., 0]))
+    h = torch.autograd.grad((g ** 2).sum(), x)[0]
+    assert torch.isfinite(h).all() and torch.equal(h[..., 0], torch.zeros_like(h[..., 0]))
+    y = torch.randn(4, 3, dtype=torch.float64, requires_grad=True)
+    assert torch.autograd.gradgradcheck(ops.safe_norm, (y,))
+    scripted = torch.jit.script(ops.safe_norm)
+    assert torch.equal(scripted(x.detach(), 1), n.detach())
+

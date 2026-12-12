@@ -6,7 +6,8 @@ their defined values; energy, slope and curvature are continuous across every sw
 and Hessians equal central differences inside the switches; the energy does not depend on the numbering of the
 atoms; the host, PyTorch and TorchScript forms agree; and the model option reaches the energy and the export.
 The smooth torsions leave the energy unchanged outside their windows and at planar and linear hydrogen bonds,
-remove the kinks there and keep exact derivatives.
+remove the kinks there and keep exact derivatives. A search kept to listed hydrogens gives them the energies and
+derivatives of the full search.
 """
 import math
 
@@ -459,3 +460,37 @@ def test_hbond_torsion_option():
     assert torch.allclose(node_energy, built(_graph(x, z))["node_energy"].detach(), rtol=0.0, atol=1e-10)
     with pytest.raises(ValueError, match="hbond_torsion"):
         PM7(hbond_torsion="soft")
+
+
+def test_search_kept_to_listed_hydrogens(monkeypatch):
+    """With a list of hydrogens the PM7 and H4 terms search the bonds of those alone: they get the energies of the
+    full search and every other atom none, with the forces and second derivatives of their part of the full term,
+    in the host, TorchScript and eagerly run TorchScript forms."""
+    z, x = _hbond_cluster()
+    compiled = {cr.pm7_hbond: torch.jit.script(cr.pm7_hbond), cr.h4_hbond: torch.jit.script(cr.h4_hbond)}
+    v = torch.tensor(np.random.default_rng(5).normal(size=x.shape))
+    for term, options in [(cr.pm7_hbond, (None, False, False)), (cr.pm7_hbond, (None, True, True)),
+                          (cr.h4_hbond, ())]:
+        p = torch.tensor(x, requires_grad=True)
+        full = term(z, p, TABLES, *options)
+        active = [i for i, e in enumerate(full.tolist()) if e != 0.0]
+        listed = active[::2]
+        assert 0 < len(listed) < len(active)
+        index = torch.tensor(listed)
+        part = term(z, p, TABLES, *options, None, listed)
+        others = torch.ones(len(z), dtype=torch.bool)
+        others[index] = False
+        torch.testing.assert_close(part[index], full[index], rtol=1e-14, atol=1e-14)
+        assert float(part[others].abs().sum()) == 0.0
+        g_full, = torch.autograd.grad(full[index].sum(), p, create_graph=True)
+        g_part, = torch.autograd.grad(part.sum(), p, create_graph=True)
+        torch.testing.assert_close(g_part, g_full, rtol=1e-10, atol=1e-12)
+        h_full, = torch.autograd.grad((g_full * v).sum(), p)
+        h_part, = torch.autograd.grad((g_part * v).sum(), p)
+        torch.testing.assert_close(h_part, h_full, rtol=1e-8, atol=1e-10)
+        scripted = compiled[term](z, p, TABLES, *options, None, listed)
+        with monkeypatch.context() as m:
+            _scripted_branches(m, cr)
+            branches = term(z, p, TABLES, *options, None, listed)
+        torch.testing.assert_close(scripted, part, rtol=1e-12, atol=1e-12)
+        torch.testing.assert_close(branches, part, rtol=1e-12, atol=1e-12)
