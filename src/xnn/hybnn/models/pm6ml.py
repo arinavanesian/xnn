@@ -33,6 +33,7 @@ from xnn.common.models.dispersion import DispersionCorrection
 from xnn.common.models.hub import ModelFormat, register_format
 from xnn.common.models.registry import register_model
 from xnn.sqmnn.common.constants import EV_TO_KCAL
+from xnn.sqmnn.models.core import require_molecular
 from xnn.sqmnn.models.methods import PM6
 from xnn.trfnn.models.et import EquivariantTransformer
 
@@ -78,6 +79,8 @@ class _CorrectedPM6(InteratomicPotential):
         return self.pm6
 
     def forward(self, data: AtomicGraph) -> Dict[str, Tensor]:
+        # the correction has no lattice sums, so a periodic PM6 energy would carry a molecular correction
+        require_molecular(data, "PM6 with a machine-learned correction")
         out = dict(self._pm6()(data))
         ml = self.correction(data)
         energy_ml = ml["energy"] * self.scale

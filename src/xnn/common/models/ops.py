@@ -493,6 +493,18 @@ def segment_softmax(logits: Tensor, index: Tensor, num_segments: int,
     return ex / (scatter_sum(ex, index, num_segments) + torch.exp(-zmax))[index]
 
 
+def safe_norm(x: Tensor, dim: int = -1) -> Tensor:
+    """Euclidean norm over ``dim`` that is zero, with zero derivatives of every order, at the origin.
+
+    Away from the origin it equals the norm. At the origin the plain norm has a
+    masked first derivative but an undefined second one, which turns the
+    force-loss gradients of a zero vector (an atom without neighbors) into NaN.
+    """
+    s = (x * x).sum(dim)
+    pos = s > 0
+    return torch.where(pos, torch.sqrt(torch.where(pos, s, torch.ones_like(s))), torch.zeros_like(s))
+
+
 def gather_rows(src: Tensor, index: Tensor) -> Tensor:
     """Rows ``src[index]`` (dim 0), with the faster kernels of the device.
 

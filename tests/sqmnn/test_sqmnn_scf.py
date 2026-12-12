@@ -96,6 +96,25 @@ def test_diis_keeps_the_fock_matrix_where_its_solve_fails(monkeypatch):
     assert not torch.equal(solved[0], F[0])
 
 
+def test_host_eigh_falls_back_to_the_device_solver(monkeypatch):
+    """A host eigenvalue solve that does not converge is done again by the solver of the matrix's own device."""
+    A = torch.as_tensor(np.random.default_rng(5).normal(size=(2, 6, 6)), dtype=torch.float32)
+    A = A + A.transpose(-1, -2)
+    solve, calls = torch.linalg.eigh, []
+    torch.testing.assert_close(scf._eigh_on_host(A)[0], solve(A)[0])
+
+    def fail_first(M):
+        calls.append(M)
+        if len(calls) == 1:
+            raise torch.linalg.LinAlgError("linalg.eigh: The algorithm failed to converge")
+        return solve(M)
+    monkeypatch.setattr(torch.linalg, "eigh", fail_first)
+    e, v = scf._eigh_on_host(A)
+    assert len(calls) == 2 and calls[1] is A
+    torch.testing.assert_close(e, solve(A)[0])
+    torch.testing.assert_close(v @ torch.diag_embed(e) @ v.transpose(-1, -2), A, atol=1e-5, rtol=1e-5)
+
+
 def test_diis_static_form_matches_host_count():
     """The static DIIS (device-side count, whole ring with empty slots decoupled) gives the extrapolations of the
     host-counted one, before and after the ring wraps and after a reset."""

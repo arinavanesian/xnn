@@ -1384,6 +1384,8 @@ PM6-ML
   Br and I, and the model refuses other elements.
 - Each structure provides its own ``total_charge`` and ``spin_multiplicity``,
   which PM6 uses. Open shells are treated unrestricted.
+- The model covers molecules and refuses a periodic cell, because its correction
+  has no lattice sums.
 - ``energy`` is the heat of formation in eV, and ``heat_of_formation`` is the
   same value in kcal/mol, as MOPAC reports it. The three parts are returned as
   ``energy_pm6``, ``energy_disp`` and ``energy_ml``. The PM6 outputs, such as
@@ -1474,10 +1476,23 @@ the self-consistent field.
 ``energy`` is the heat of formation in eV and the outputs also include
 ``heat_of_formation`` (kcal/mol), ``charges``, ``dipole``, ``homo_energy`` (the
 energy of the highest occupied orbital, eV) and ``ionization_potential`` (its
-negative, Koopmans' theorem). The methods handle
-molecules only. The published parameters are downloaded from the MOPAC sources
+negative, Koopmans' theorem). The published parameters are downloaded from the MOPAC sources
 on first use, with a ``LICENSE.txt`` beside them and a one-time warning about
 the license that applies to them.
+
+**Periodic cells**
+
+.. code-block:: python
+
+   model = PM7()                       # Cells summed like MOPAC (the default)
+   model = PM7(lattice_sum="ewald")    # Converged lattice sums, for fits on crystals
+
+- A structure with a cell and ``pbc`` is a crystal. The methods evaluate it at the Gamma point, as MOPAC does.
+- The default ``lattice_sum="cutoff"`` sums the images of every atom within ``lattice_cutoff`` (30 Angstrom)
+  and reproduces MOPAC. The energy of such a sum depends on the size and shape of the cell.
+- ``lattice_sum="ewald"`` sums the electrostatics to infinity, so they no longer depend on the cell's
+  shape. Use it when you fit to crystals. It needs three periodic axes.
+- A cell must be neutral. Forces and the stress come from the energy, so a trainer can fit to both.
 
 **SCF convergence**
 
@@ -1590,6 +1605,8 @@ elements up to radon. The methods are described in these papers:
   stay fixed.
 - The xtb program can also run a parameter file written by
   ``parameter_text()``.
+- The methods cover molecules, and refuse a structure that carries a periodic
+  cell. For crystals use PM3 to PM7 above or DFTB1 to DFTB3 below.
 - Hessians are exact, see :ref:`howto-hessians`.
 
 
@@ -1678,6 +1695,8 @@ cover molecules of H, C, N, O and F.
   non-periodic box.
 - ``atomization_energy`` is the energy of the isolated atoms minus the total
   energy, in eV.
+- The methods cover molecules, and refuse a structure that carries a periodic
+  cell. For crystals use PM3 to PM7 or DFTB1 to DFTB3.
 - OM2 and OM3 also return ``heat_of_formation`` in kcal/mol. Following their
   parameterization, they treat the atomization energy as an enthalpy at
   298 K and add the experimental heats of formation of the atoms.

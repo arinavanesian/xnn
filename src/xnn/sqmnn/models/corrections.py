@@ -10,7 +10,9 @@
 * :func:`nsp2_correction` -- stabilization of planar secondary and tertiary
   amine nitrogens, ``-0.5 exp(-10 (2 pi - sum of angles))`` (PM6, eq 12 of
   the PM6 paper);
-* :func:`si_o_h_correction` -- the Si-O-H bending term of PM7.
+* :func:`si_o_h_correction` -- the Si-O-H bending term of PM7;
+* :func:`periodic_corrections` -- the same terms per atom of a periodic cell, each term of the infinite
+  crystal counted once.
 
 Discrete choices (bonds, groups) are made on the detached geometry; the
 energies are differentiable functions of the positions. The topology searches and
@@ -28,6 +30,7 @@ import torch
 from torch import Tensor
 
 from ..common import elements as el
+from .periodic import image_translations
 from .tape import TorchOps, host_term, safe_acos
 
 # Jurecka-type dispersion of PM7: C6 (J nm^6 / mol), van der Waals radii (pm) and
@@ -115,10 +118,14 @@ def _np_bond_topology(z: Sequence[int], pos: Tensor) -> List[List[int]]:
     return bonds
 
 
+#: Distance (Angstrom) within which images of one atom count as equally near to the donor of a hydrogen bond, in
+#: float64; float32 distances use ``_NEAREST_SLACK_32``, above their round-off at the lengths of a lattice sum.
+_NEAREST_SLACK = 1e-6
+_NEAREST_SLACK_32 = 1e-4
 
 
 def _np_hbond_triples(z: Sequence[int], x: np.ndarray, D: np.ndarray, r_xh: float, cutoff: float,
-                      heavy=(7, 8)) -> np.ndarray:
+                      heavy=(7, 8), ids=None, hydrogens=None) -> np.ndarray:
     """:func:`_hbond_candidates` of host arrays ``(T, 3)``."""
     none = np.zeros((0, 3), dtype=np.int64)
     zz = np.asarray(z)
@@ -127,6 +134,10 @@ def _np_hbond_triples(z: Sequence[int], x: np.ndarray, D: np.ndarray, r_xh: floa
         is_heavy |= zz == v
     acc = np.nonzero(is_heavy)[0]
     is_h = zz == 1
+    if hydrogens is not None:
+        listed = np.zeros(len(zz), dtype=bool)
+        listed[np.asarray(hydrogens, dtype=np.int64)] = True
+        is_h &= listed
     if len(acc) == 0:
         return none
     near = (D[acc] < r_xh) & is_h[None, :]                                            # (n_heavy, n)
@@ -146,6 +157,15 @@ def _np_hbond_triples(z: Sequence[int], x: np.ndarray, D: np.ndarray, r_xh: floa
     v1, v2 = x[k] - x[j], x[i] - x[j]
     cosang = (v1[:, 0] * v2[:, 0] + v1[:, 1] * v2[:, 1] + v1[:, 2] * v2[:, 2]) / (D[k, j] * D[i, j])
     wide = np.arccos(np.clip(cosang, -1.0, 1.0)) > 0.5 * math.pi
+    if ids is not None:
+        # the distance of every donor to the nearest image of every atom of the cell (the images of one atom side
+        # by side)
+        donors, row = np.unique(i, return_inverse=True)
+        labels, col = np.unique(np.asarray(ids), return_inverse=True)
+        order = np.argsort(col, kind="stable")
+        nearest = np.minimum.reduceat(D[donors][:, order], np.searchsorted(col[order], np.arange(len(labels))), 1)
+        slack = _NEAREST_SLACK if D.dtype == np.float64 else _NEAREST_SLACK_32
+        wide &= D[i, k] <= nearest[row, col[k]] + slack
     i, j, k = i[wide], j[wide], k[wide]
     if len(i) == 0:
         return none
@@ -190,10 +210,10 @@ def _np_farthest_of(dh: np.ndarray, cands: np.ndarray) -> np.ndarray:
     return np.where(valid.any(-1), cands[rows, np.arange(cands.shape[1])[None, :], pos], -1)
 
 
-def _np_pm7_hbond_tables(z: Sequence[int], x: np.ndarray, smooth: bool = False):
+def _np_pm7_hbond_tables(z: Sequence[int], x: np.ndarray, smooth: bool = False, ids=None, hydrogens=None):
     """:func:`_pm7_hbond_tables` of the host array ``x`` as host arrays, the form of an eager model."""
     D = _distances(x)
-    t = _np_hbond_triples(z, x, D, 1.4, 8.0 if smooth else 7.0)
+    t = _np_hbond_triples(z, x, D, 1.4, 8.0 if smooth else 7.0, ids=ids, hydrogens=hydrogens)
     if len(t) == 0:
         return None
     zz = np.asarray(z)
@@ -559,12 +579,19 @@ def dispersion_energy(ops: TorchOps, p: Tensor, ia: Tensor, ib: Tensor, r0: Tens
     """The PM7 dispersion per atom of the pairs ``ia``, ``ib`` (a term of :func:`~.tape.host_term`)."""
     ja, jb = ops.array(ia, p), ops.array(ib, p)
     rij = ops.norm(ops.take(p, ja) - ops.take(p, jb))
-    rnm = rij * 0.1
-    damp = 1.0 / (1.0 + ops.exp(-alpha * (rnm / (s * ops.array(r0, p)) - 1.0)))
-    r3 = rnm * rnm * rnm
-    e = -scale * ops.array(c6ab, p) / (r3 * r3) * damp / (1000.0 * 4.184)
+    e = dispersion_pairs(ops, rij, ops.array(r0, p), ops.array(c6ab, p), alpha, s, scale)
     e = 0.5 * ops.where(ops.value(rij) < 100.0, e, 0.0)
     return ops.index_add(n, ja, e) + ops.index_add(n, jb, e)
+
+
+def dispersion_pairs(ops: TorchOps, rij: Tensor, r0: Tensor, c6ab: Tensor, alpha: float, s: float,
+                     scale: float) -> Tensor:
+    """The damped PM7 dispersion energies (kcal/mol) of pairs at the distances ``rij`` (Angstrom) with the
+    constants ``r0`` and ``c6ab`` of :func:`_dispersion_pair_constants`."""
+    rnm = rij * 0.1
+    damp = 1.0 / (1.0 + ops.exp(-alpha * (rnm / (s * r0) - 1.0)))
+    r3 = rnm * rnm * rnm
+    return -scale * c6ab / (r3 * r3) * damp / (1000.0 * 4.184)
 
 
 def pm7_dispersion(z: List[int], pos: Tensor, bonds: List[List[int]], tables: Dict[str, Tensor],
@@ -612,15 +639,26 @@ def _host_dispersion(z: List[int], bonds: List[List[int]], pos: Tensor
     if len(have) < 2:
         return None
     dt = np.float32 if pos.dtype == torch.float32 else np.float64
-    c6 = np.array([(0.95 if len(bonds[i]) == 4 else 1.65) if z[i] == 6 else _DISP_C6[z[i]] for i in have], dtype=dt)
-    nn_ = np.array([_DISP_N[z[i]] for i in have], dtype=dt)
-    rr = np.array([_DISP_R[z[i]] for i in have], dtype=dt)
+    c6, nn_, rr = _dispersion_atoms([z[i] for i in have], [len(bonds[i]) for i in have], dt)
     a, b = np.triu_indices(len(have), 1)
+    c6ab, r0 = _dispersion_pair_constants(c6, nn_, rr, a, b)
+    ia, ib = np.asarray(have)[a], np.asarray(have)[b]
+    return tuple(torch.from_numpy(np.ascontiguousarray(v)).to(pos.device) for v in (ia, ib, r0, c6ab))
+
+
+def _dispersion_atoms(z: List[int], n_bonds: List[int], dt) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """The C6, effective electron numbers and radii of atoms with dispersion data (a carbon's C6 by its bonds)."""
+    c6 = np.array([(0.95 if k == 4 else 1.65) if v == 6 else _DISP_C6[v] for v, k in zip(z, n_bonds)], dtype=dt)
+    return c6, np.array([_DISP_N[v] for v in z], dtype=dt), np.array([_DISP_R[v] for v in z], dtype=dt)
+
+
+def _dispersion_pair_constants(c6: np.ndarray, nn_: np.ndarray, rr: np.ndarray, a: np.ndarray,
+                               b: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    """The Slater-Kirkwood C6 and the damping radius R0 of the atom pairs ``(a, b)``."""
     c6ab = (2.0 * (c6[a] ** 2 * c6[b] ** 2 * nn_[a] * nn_[b]) ** (1.0 / 3.0)
             / ((c6[a] * nn_[b] ** 2) ** (1.0 / 3.0) + (c6[b] * nn_[a] ** 2) ** (1.0 / 3.0)))
     r0 = (rr[a] ** 3 + rr[b] ** 3) / (rr[a] ** 2 + rr[b] ** 2) / 1000.0 * 2.0
-    ia, ib = np.asarray(have)[a], np.asarray(have)[b]
-    return tuple(torch.from_numpy(np.ascontiguousarray(v)).to(pos.device) for v in (ia, ib, r0, c6ab))
+    return c6ab, r0
 
 
 @torch.jit.unused
@@ -631,10 +669,16 @@ def _on_host_dispersion(pos: Tensor, ia: Tensor, ib: Tensor, r0: Tensor, c6ab: T
     return host_term(lambda ops, p: dispersion_energy(ops, p, ia, ib, r0, c6ab, n, alpha, s, scale), pos)
 
 
-def _hbond_candidates(z: List[int], x: Tensor, D: Tensor, r_xh: float, cutoff: float, heavy: List[int]) -> Tensor:
+def _hbond_candidates(z: List[int], x: Tensor, D: Tensor, r_xh: float, cutoff: float, heavy: List[int],
+                      ids: Optional[List[int]] = None, hydrogens: Optional[List[int]] = None) -> Tensor:
     """Candidate hydrogen bonds ``(donor, H, acceptor)`` ``(T, 3)`` found by distance and angle (``D`` the
     distance matrix of :func:`distances`), in the order of a loop over the heavy atoms, their hydrogens and the
-    other heavy atoms; a bond found from both ends (a hydrogen within ``r_xh`` of both) in its first order."""
+    other heavy atoms; a bond found from both ends (a hydrogen within ``r_xh`` of both) in its first order. With
+    ``ids`` (the atom of a periodic cell that each atom is or images) a bond takes its acceptor at the image of that
+    atom nearest to the donor (every image at that distance, within ``_NEAREST_SLACK`` or, in float32,
+    ``_NEAREST_SLACK_32``), so none joins two images
+    of one atom. With ``hydrogens`` the search keeps to the bonds of those hydrogens (atom indices): the candidates
+    of the full search that hold one of them, in its order."""
     device = x.device
     none = torch.zeros((0, 3), dtype=torch.long, device=device)
     zz = torch.tensor(z, dtype=torch.long, device=device)
@@ -643,6 +687,9 @@ def _hbond_candidates(z: List[int], x: Tensor, D: Tensor, r_xh: float, cutoff: f
         is_heavy = is_heavy | (zz == v)
     acc = is_heavy.nonzero().squeeze(-1)
     is_h = zz == 1
+    if hydrogens is not None:
+        listed = torch.tensor(hydrogens, dtype=torch.long, device=device)
+        is_h = is_h & (torch.zeros_like(zz).index_add(0, listed, torch.ones_like(listed)) > 0)
     if acc.shape[0] == 0:
         return none
     # the hydrogens in the order the heavy atoms claim them (each by the first heavy atom within r_xh)
@@ -667,6 +714,15 @@ def _hbond_candidates(z: List[int], x: Tensor, D: Tensor, r_xh: float, cutoff: f
     # the angle k-j-i at the hydrogen, the three products summed in order
     cosang = (v1[:, 0] * v2[:, 0] + v1[:, 1] * v2[:, 1] + v1[:, 2] * v2[:, 2]) / (D[k, j] * D[i, j])
     wide = torch.acos(torch.clamp(cosang, -1.0, 1.0)) > 0.5 * 3.141592653589793
+    if ids is not None:
+        # the acceptor at the image of its atom nearest to the donor (which is the donor itself for its own atom)
+        cell_atom = torch.tensor(ids, dtype=torch.long, device=device)
+        n_all = D.shape[0]
+        nearest = torch.full((n_all, int(cell_atom.max()) + 1), float("inf"), dtype=D.dtype, device=device)
+        nearest = nearest.scatter_reduce(1, cell_atom.unsqueeze(0).expand(n_all, n_all), D, "amin")
+        # _NEAREST_SLACK and _NEAREST_SLACK_32 as literals, because TorchScript takes no module-level float
+        slack = 1e-6 if D.dtype == torch.float64 else 1e-4
+        wide = wide & (D[i, k] <= nearest[i, cell_atom[k]] + slack)
     i, j, k = i[wide], j[wide], k[wide]
     if i.shape[0] == 0:
         return none
@@ -679,10 +735,11 @@ def _hbond_candidates(z: List[int], x: Tensor, D: Tensor, r_xh: float, cutoff: f
     return torch.stack([i, j, k], 1)[~earlier]
 
 
-def _hbond_triples(z: List[int], x: Tensor, D: Tensor, r_xh: float, cutoff: float,
-                   heavy: List[int]) -> List[List[int]]:
+def _hbond_triples(z: List[int], x: Tensor, D: Tensor, r_xh: float, cutoff: float, heavy: List[int],
+                   ids: Optional[List[int]] = None, hydrogens: Optional[List[int]] = None) -> List[List[int]]:
     """:func:`_hbond_candidates` as a list."""
-    return torch.jit.annotate(List[List[int]], _hbond_candidates(z, x, D, r_xh, cutoff, heavy).tolist())
+    return torch.jit.annotate(List[List[int]],
+                              _hbond_candidates(z, x, D, r_xh, cutoff, heavy, ids, hydrogens).tolist())
 
 
 def _row(D: Tensor, cache: Dict[int, List[float]], i: int) -> List[float]:
@@ -730,16 +787,17 @@ def _farthest_of(dh: Tensor, cands: Tensor) -> Tensor:
     return torch.where(valid.any(-1), cands.gather(-1, pos).squeeze(-1), torch.full_like(pos.squeeze(-1), -1))
 
 
-def _pm7_hbond_tables(z: List[int], x: Tensor, tables: Dict[str, Tensor],
-                      smooth: bool = False) -> Optional[Dict[str, Tensor]]:
+def _pm7_hbond_tables(z: List[int], x: Tensor, tables: Dict[str, Tensor], smooth: bool = False,
+                      ids: Optional[List[int]] = None,
+                      hydrogens: Optional[List[int]] = None) -> Optional[Dict[str, Tensor]]:
     """The candidate PM7 hydrogen bonds of the positions ``x`` as tables (``None`` if none): atoms ``A, H, B``
     ``(R, 3)``; per end (donor and acceptor side, second axis) the atoms ``center, r1, r2, r3`` ``(R, 2, 4)``
     (MOPAC's DH+ reference atoms), the flags ``tcs, tcs2, zero_t, one_t`` ``(R, 2, 4)`` and the shifts ``shift,
     shift2, tshift`` ``(R, 2, 3)``; the scale ``s_c`` and the O...O flag ``(R,)``. With ``smooth`` the rows are
-    the configurations of :func:`_hb_smooth_tables`."""
+    the configurations of :func:`_hb_smooth_tables`; ``ids`` and ``hydrogens`` as in :func:`_hbond_candidates`."""
     device = x.device
     D = distances(x)
-    t = _hbond_candidates(z, x, D, 1.4, 8.0 if smooth else 7.0, [7, 8])
+    t = _hbond_candidates(z, x, D, 1.4, 8.0 if smooth else 7.0, [7, 8], ids, hydrogens)
     if t.shape[0] == 0:
         return None
     zz = torch.tensor(z, dtype=torch.long, device=device)
@@ -1198,14 +1256,15 @@ def _hb_smooth_torsion(ops: TorchOps, pos: Tensor, center: Tensor, r1: Tensor, r
 
 def pm7_hbond_energy(ops: TorchOps, z: List[int], pos: Tensor, tables: Dict[str, Tensor],
                      constants: Optional[List[float]] = None, smooth: bool = False,
-                     torsion: bool = False) -> Optional[Tensor]:
+                     torsion: bool = False, ids: Optional[List[int]] = None,
+                     hydrogens: Optional[List[int]] = None) -> Optional[Tensor]:
     """The PM7 hydrogen-bond energies per atom (a term of :func:`~.tape.host_term`; ``None`` without bonds),
-    with the ``constants`` of :data:`HBOND` when given; ``smooth`` and ``torsion`` the forms of
+    with the ``constants`` of :data:`HBOND` when given; ``smooth``, ``torsion``, ``ids`` and ``hydrogens`` as in
     :func:`pm7_hbond`."""
     deg = math.pi / 180.0
     x = ops.host(pos)
-    t = _pm7_hbond_tables(z, x, tables, smooth) if torch.jit.is_scripting() \
-        else _host_tables(0, z, x, ops.host_arrays, smooth)
+    t = _pm7_hbond_tables(z, x, tables, smooth, ids, hydrogens) if torch.jit.is_scripting() \
+        else _host_tables(0, z, x, ops.host_arrays, smooth, ids, hydrogens)
     if t is None:
         return None
     ahb, atoms, flags = ops.array(t["ahb"], pos), ops.array(t["atoms"], pos), ops.array(t["flags"], pos)
@@ -1299,7 +1358,8 @@ def pm7_hbond_energy(ops: TorchOps, z: List[int], pos: Tensor, tables: Dict[str,
 
 
 def pm7_hbond(z: List[int], pos: Tensor, tables: Dict[str, Tensor], constants: Optional[Tensor] = None,
-              smooth: bool = False, torsion: bool = False) -> Tensor:
+              smooth: bool = False, torsion: bool = False, ids: Optional[List[int]] = None,
+              hydrogens: Optional[List[int]] = None) -> Tensor:
     """PM7 hydrogen-bond correction, per hydrogen atom (kcal/mol).
 
     The third-generation correction of Korth (J. Chem. Theory Comput. 6, 3808,
@@ -1336,40 +1396,50 @@ def pm7_hbond(z: List[int], pos: Tensor, tables: Dict[str, Tensor], constants: O
     and the sine of the lone-pair angle uses the hydrogen's distance from the
     axis, rounded within 0.1 Angstrom. The energy is unchanged outside these
     windows and at exactly planar or linear arrangements.
+
+    ``ids`` (for the images of a periodic cell: the atom of the cell that each atom is or images) keeps the bonds
+    whose acceptor is the image of its atom nearest to the donor, so none joins two images of one atom.
+
+    ``hydrogens`` (atom indices) keeps the search to the bonds of those hydrogens: they get the energies of the
+    full search, every other atom none.
     """
     if torch.jit.is_scripting():
         c: Optional[List[float]] = None
         if constants is not None:
             c = [float(constants[0]), float(constants[1]), float(constants[2])]
-        e = pm7_hbond_energy(TorchOps(), z, pos, tables, c, smooth, torsion)
+        e = pm7_hbond_energy(TorchOps(), z, pos, tables, c, smooth, torsion, ids, hydrogens)
         return e if e is not None else pos.new_zeros(len(z))
     if constants is None:
-        return _on_host(0, z, pos, tables, None, smooth, torsion)
-    return _host_hbond(z, pos, tables, constants, smooth, torsion)
+        return _on_host(0, z, pos, tables, None, smooth, torsion, ids, hydrogens)
+    return _host_hbond(z, pos, tables, constants, smooth, torsion, ids, hydrogens)
 
 
 @torch.jit.unused
 def _host_hbond(z: List[int], pos: Tensor, tables: Dict[str, Tensor], constants: Tensor,
-                smooth: bool = False, torsion: bool = False) -> Tensor:
+                smooth: bool = False, torsion: bool = False, ids: Optional[List[int]] = None,
+                hydrogens: Optional[List[int]] = None) -> Tensor:
     """:func:`pm7_hbond` with ``constants`` on the host tape."""
     if not constants.requires_grad:
-        return _on_host(0, z, pos, tables, constants.tolist(), smooth, torsion)
+        return _on_host(0, z, pos, tables, constants.tolist(), smooth, torsion, ids, hydrogens)
     # the energy is linear in the constants: one evaluation per constant at unit value
-    unit = [_on_host(0, z, pos, tables, [1.0 if j == i else 0.0 for j in range(3)], smooth, torsion)
-            for i in range(3)]
+    unit = [_on_host(0, z, pos, tables, [1.0 if j == i else 0.0 for j in range(3)], smooth, torsion, ids,
+                     hydrogens) for i in range(3)]
     c = constants.to(pos.dtype)
     return c[0] * unit[0] + c[1] * unit[1] + c[2] * unit[2]
 
 
 @torch.jit.unused
 def _on_host(kind: int, z: List[int], pos: Tensor, tables: Dict[str, Tensor],
-             constants: Optional[List[float]] = None, smooth: bool = False, torsion: bool = False) -> Tensor:
+             constants: Optional[List[float]] = None, smooth: bool = False, torsion: bool = False,
+             ids: Optional[List[int]] = None, hydrogens: Optional[List[int]] = None) -> Tensor:
     """A term on the host tape (see :func:`~.tape.host_term`): 0 PM7 hydrogen bonds (with ``constants``, smooth
-    or not, smooth torsions or not), 1 H4, 2 H-H repulsion."""
+    or not, smooth torsions or not), 1 H4, 2 H-H repulsion; ``ids`` and ``hydrogens`` as in :func:`pm7_hbond`."""
     if kind == 0:
-        return host_term(lambda ops, p: pm7_hbond_energy(ops, z, p, tables, constants, smooth, torsion), pos)
-    energy = (pm7_hbond_energy, h4_energy, lambda ops, z_, p, t_: hh_energy(ops, z_, p))[kind]
-    return host_term(lambda ops, p: energy(ops, z, p, tables), pos)
+        return host_term(lambda ops, p: pm7_hbond_energy(ops, z, p, tables, constants, smooth, torsion, ids,
+                                                         hydrogens), pos)
+    if kind == 1:
+        return host_term(lambda ops, p: h4_energy(ops, z, p, tables, ids, hydrogens), pos)
+    return host_term(lambda ops, p: hh_energy(ops, z, p), pos)
 
 
 def _horner(x: Tensor, coefficients: List[float]) -> Tensor:
@@ -1385,14 +1455,16 @@ def _smoothstep7(x: Tensor) -> Tensor:
     return x2 * x2 * _horner(x, [-20.0, 70.0, -84.0, 35.0])
 
 
-def _h4_tables(z: List[int], x: Tensor, tables: Dict[str, Tensor]) -> Optional[Dict[str, Tensor]]:
+def _h4_tables(z: List[int], x: Tensor, tables: Dict[str, Tensor], ids: Optional[List[int]] = None,
+               hydrogens: Optional[List[int]] = None) -> Optional[Dict[str, Tensor]]:
     """The candidate H4 hydrogen bonds of the positions ``x`` as tables (``None`` if none): per bond the atoms
     ``A, B, H, donor, acceptor, C, O2`` (``tab``, the carboxylate carbon and its other oxygen -1 where none),
     the scale ``c`` and the group masks; and the atom pairs of the smooth bond counts (``pa``, ``pb``, their
-    radius sums ``lo``, whether within them ``inner``, whether ``pb`` is a hydrogen ``b_h``)."""
+    radius sums ``lo``, whether within them ``inner``, whether ``pb`` is a hydrogen ``b_h``); ``ids`` and
+    ``hydrogens`` as in :func:`_hbond_candidates`."""
     device = x.device
     D = distances(x)
-    triples = _hbond_triples(z, x, D, 1.15, 5.5, [7, 8, 16])
+    triples = _hbond_triples(z, x, D, 1.15, 5.5, [7, 8, 16], ids, hydrogens)
     if len(triples) == 0:
         return None
     zz = torch.tensor(z, dtype=torch.long, device=device)
@@ -1436,10 +1508,10 @@ def _h4_tables(z: List[int], x: Tensor, tables: Dict[str, Tensor]) -> Optional[D
     return out
 
 
-def _np_h4_tables(z: Sequence[int], x: np.ndarray):
+def _np_h4_tables(z: Sequence[int], x: np.ndarray, ids=None, hydrogens=None):
     """:func:`_h4_tables` on the host (NumPy), the form of an eager model."""
     D = _distances(x)
-    triples = _np_hbond_triples(z, x, D, 1.15, 5.5, heavy=(7, 8, 16)).tolist()
+    triples = _np_hbond_triples(z, x, D, 1.15, 5.5, heavy=(7, 8, 16), ids=ids, hydrogens=hydrogens).tolist()
     if not triples:
         return None
     cov = np.array([el.COVALENT_RADIUS[v] or 0.0 for v in z], dtype=x.dtype)
@@ -1470,20 +1542,24 @@ def _np_h4_tables(z: Sequence[int], x: np.ndarray):
 
 
 @torch.jit.unused
-def _host_tables(kind: int, z: List[int], x: Tensor, numpy_out: bool,
-                 smooth: bool = False) -> Optional[Dict[str, Tensor]]:
+def _host_tables(kind: int, z: List[int], x: Tensor, numpy_out: bool, smooth: bool = False,
+                 ids: Optional[List[int]] = None,
+                 hydrogens: Optional[List[int]] = None) -> Optional[Dict[str, Tensor]]:
     """The tables of a hydrogen-bond term (0 PM7, 1 H4) from the host (NumPy) topology searches, the form of an
     eager model: NumPy arrays for the tape (``numpy_out``), else tensors on the device of ``x``. The tape's
     search is handed, by atoms and exact positions, to the PyTorch form of the same evaluation's second
-    derivatives (taken once). ``smooth`` selects the smooth PM7 tables."""
+    derivatives (taken once). ``smooth`` selects the smooth PM7 tables; ``ids`` and ``hydrogens`` as in
+    :func:`_hbond_candidates`."""
     xn = _host(x)
-    key = (kind, smooth, tuple(z), xn.tobytes())
+    key = (kind, smooth, tuple(z), None if ids is None else tuple(ids),
+           None if hydrogens is None else tuple(hydrogens), xn.tobytes())
     t = None if numpy_out else _TABLE_CACHE.pop(key, None)
     if t is None:
-        t = _np_pm7_hbond_tables(list(z), xn, smooth) if kind == 0 else _np_h4_tables(list(z), xn)
+        t = _np_pm7_hbond_tables(list(z), xn, smooth, ids, hydrogens) if kind == 0 \
+            else _np_h4_tables(list(z), xn, ids, hydrogens)
     if numpy_out:
         _TABLE_CACHE[key] = t
-        while len(_TABLE_CACHE) > 4:
+        while len(_TABLE_CACHE) > _TABLE_CACHE_SIZE:
             _TABLE_CACHE.pop(next(iter(_TABLE_CACHE)))
     if t is None or numpy_out:
         return t
@@ -1491,6 +1567,8 @@ def _host_tables(kind: int, z: List[int], x: Tensor, numpy_out: bool,
 
 
 _TABLE_CACHE: Dict[tuple, Optional[dict]] = {}
+#: Searches kept for the second derivatives: one per group of a periodic cell's atoms, each taken once.
+_TABLE_CACHE_SIZE = 256
 
 
 def _h4_code(zd: int, za: int) -> int:
@@ -1518,10 +1596,13 @@ def _h4_scale(zd: int, za: int) -> float:
     return 0.0
 
 
-def h4_energy(ops: TorchOps, z: List[int], pos: Tensor, tables: Dict[str, Tensor]) -> Optional[Tensor]:
-    """The H4 hydrogen-bond energies per atom (a term of :func:`~.tape.host_term`; ``None`` without bonds)."""
+def h4_energy(ops: TorchOps, z: List[int], pos: Tensor, tables: Dict[str, Tensor],
+              ids: Optional[List[int]] = None, hydrogens: Optional[List[int]] = None) -> Optional[Tensor]:
+    """The H4 hydrogen-bond energies per atom (a term of :func:`~.tape.host_term`; ``None`` without bonds);
+    ``ids`` and ``hydrogens`` as in :func:`pm7_hbond`."""
     x = ops.host(pos)
-    t = _h4_tables(z, x, tables) if torch.jit.is_scripting() else _host_tables(1, z, x, ops.host_arrays)
+    t = _h4_tables(z, x, tables, ids, hydrogens) if torch.jit.is_scripting() \
+        else _host_tables(1, z, x, ops.host_arrays, False, ids, hydrogens)
     if t is None:
         return None
     # smooth bond counts per atom: all neighbors, hydrogens and the others (a neighbor counts 1 within the sum
@@ -1575,7 +1656,8 @@ def h4_energy(ops: TorchOps, z: List[int], pos: Tensor, tables: Dict[str, Tensor
     return ops.index_add(len(z), H, e)
 
 
-def h4_hbond(z: List[int], pos: Tensor, tables: Dict[str, Tensor]) -> Tensor:
+def h4_hbond(z: List[int], pos: Tensor, tables: Dict[str, Tensor], ids: Optional[List[int]] = None,
+             hydrogens: Optional[List[int]] = None) -> Tensor:
     """Hydrogen-bond correction H4 (Rezac & Hobza, J. Chem. Theory Comput. 8,
     141, 2012) as used by PM6-ORG, per hydrogen atom (kcal/mol).
 
@@ -1585,12 +1667,12 @@ def h4_hbond(z: List[int], pos: Tensor, tables: Dict[str, Tensor]) -> Tensor:
     deviation from linearity, and the scalings of water, ammonium and
     carboxylate groups. The groups are chosen on the detached geometry; the
     energies of all hydrogen bonds are evaluated together (on the host, see
-    :func:`~.tape.host_term`).
+    :func:`~.tape.host_term`). ``ids`` and ``hydrogens`` as in :func:`pm7_hbond`.
     """
     if torch.jit.is_scripting():
-        e = h4_energy(TorchOps(), z, pos, tables)
+        e = h4_energy(TorchOps(), z, pos, tables, ids, hydrogens)
         return e if e is not None else pos.new_zeros(len(z))
-    return _on_host(1, z, pos, tables)
+    return _on_host(1, z, pos, tables, ids=ids, hydrogens=hydrogens)
 
 
 def hh_energy(ops: TorchOps, z: List[int], pos: Tensor) -> Optional[Tensor]:
@@ -1608,13 +1690,18 @@ def hh_energy(ops: TorchOps, z: List[int], pos: Tensor) -> Optional[Tensor]:
     else:
         ia, ib = _host_pairs(hs)
     r = ops.norm(ops.take(pos, ia) - ops.take(pos, ib))
+    e = hh_pairs(ops, r)
+    return ops.index_add(len(z), ia, e) + ops.index_add(len(z), ib, e)
+
+
+def hh_pairs(ops: TorchOps, r: Tensor) -> Tensor:
+    """Half the H-H repulsion (kcal/mol) of hydrogen pairs at the distances ``r`` (Angstrom)."""
     rc = ops.clamp(r, 1e-6)
     mid = _horner(rc, [-2714.952351603469651, 17103.650110591705015, -42511.857982217959943,
                        52063.196799138342612, -31430.658335972289933, 7516.084696095140316])
     far = 118.7326 * ops.exp(-1.53965 * rc ** 1.72905)
     vr = ops.value(r)
-    e = 0.5 * ops.where(vr <= 1.0, 25.46293603147693, ops.where(vr < 1.5, mid, far))
-    return ops.index_add(len(z), ia, e) + ops.index_add(len(z), ib, e)
+    return 0.5 * ops.where(vr <= 1.0, 25.46293603147693, ops.where(vr < 1.5, mid, far))
 
 
 @torch.jit.unused
@@ -1688,4 +1775,599 @@ def batch_corrections(kind: int, z_all: List[int], pos: Tensor, batch: Tensor, n
         out = out.index_add(0, idx, structure_corrections(kind, zb, pos[idx], tables, peptide_barrier, yne,
                                                                 dispersion, hbond, smooth_yne, smooth_hbond,
                                                                 smooth_torsion, hh_short))
+    return out
+
+
+#: Distance components per step of the image searches of the periodic corrections (bounds their memory).
+_IMAGE_BUDGET = 1 << 24
+
+
+def _translations(cell: Tensor, pbc: Tensor, reach: float, dtype: torch.dtype) -> Tensor:
+    """:func:`~.periodic.image_translations` of a cell, taken in ``dtype`` (that of the positions), up to the
+    length ``reach``; its periodic axes are those flagged in ``pbc`` with a nonzero lattice vector."""
+    c = cell.detach().to(dtype)
+    return image_translations(c, pbc.to(c.device).bool() & (c != 0).any(-1), reach)
+
+
+def _span(x: Tensor) -> float:
+    """An upper bound of the distances between the detached positions ``x``."""
+    if x.shape[0] < 2:
+        return 0.0
+    return 2.0 * float((x - x.mean(0)).norm(dim=-1).max())
+
+
+def _image_blocks(n: int) -> Tuple[int, int, int]:
+    """Translations, atoms and partner atoms per step of an image search over the ``n`` atoms of a cell, at most
+    ``_IMAGE_BUDGET`` distance components per step: the atoms are split only when one translation exceeds it
+    (one translation per step), the partners only when one atom does (one atom per step), so the steps visit the
+    triples (translation, atom, partner) in lexicographic order."""
+    n = max(n, 1)
+    partners = min(n, max(1, _IMAGE_BUDGET // 3))
+    atoms = min(n, max(1, _IMAGE_BUDGET // (3 * partners))) if partners == n else 1
+    steps = max(1, _IMAGE_BUDGET // (3 * atoms * partners)) if atoms == n else 1
+    return steps, atoms, partners
+
+
+def _image_cluster(pos: Tensor, cell: Tensor, pbc: Tensor, radius: float) -> Tuple[Tensor, Tensor, Tensor]:
+    """The atoms of a cell and their images within ``radius`` (Angstrom) of an atom of the cell: atom indices
+    ``(M,)``, integer translations ``(M, 3)`` and distances ``(M,)`` to the nearest atom of the cell (detached).
+
+    They are ordered by atom, then by translation (lexicographic). A lattice translation of the crystal, or of the
+    images of one atom, keeps this order, so every choice the terms make by atom order is the same for every copy
+    of a group of atoms.
+    """
+    x = pos.detach()
+    n = x.shape[0]
+    if n == 0:
+        return (torch.zeros(0, dtype=torch.long, device=x.device), torch.zeros((0, 3), dtype=torch.long,
+                device=x.device), x.new_zeros(0))
+    extent = _span(x)
+    t = _translations(cell, pbc, radius + extent, x.dtype)
+    shifts = t.to(x.dtype) @ cell.detach().to(x.dtype)
+    # an image within the radius of an atom of the cell lies within the radius plus half the cell's extent of its
+    # center (taken with a margin above the round-off of a distance): the distances to the atoms of the cell are
+    # computed for those images only
+    center, bound = x.mean(0), radius + 0.5 * extent + 1e-3
+    step = max(1, _IMAGE_BUDGET // (3 * n))
+    images = []
+    for s in range(0, t.shape[0], step):
+        ki = ((x[None, :, :] + shifts[s:s + step, None, :] - center).norm(dim=-1) <= bound).nonzero()
+        images.append(ki + torch.tensor([s, 0], dtype=torch.long, device=x.device))
+    k, i = torch.cat(images).unbind(1)
+    y = x[i] + shifts[k]                                                                 # (K, 3)
+    partners = min(n, max(1, _IMAGE_BUDGET // 3))
+    rows = max(1, _IMAGE_BUDGET // (3 * partners))
+    near = []
+    for a in range(0, y.shape[0], rows):
+        d = y.new_empty(0)
+        for b in range(0, n, partners):
+            db = (y[a:a + rows, None, :] - x[None, b:b + partners, :]).norm(dim=-1).min(-1).values    # (R,)
+            d = db if b == 0 else torch.minimum(d, db)
+        near.append(d)
+    dist = torch.cat(near)
+    inside = dist <= radius
+    atom, move, dist = i[inside], t[k[inside]], dist[inside]
+    h = int(t.abs().max())
+    w = 2 * h + 1
+    key = ((atom * w + move[:, 0] + h) * w + move[:, 1] + h) * w + move[:, 2] + h
+    order = torch.argsort(key)
+    return atom[order], move[order], dist[order]
+
+
+def lattice_pairs(pos: Tensor, cell: Tensor, pbc: Tensor, reach: float) -> Tuple[Tensor, Tensor, Tensor]:
+    """Every ordered pair of an atom of a periodic cell and an atom or image closer than ``reach``, an atom and
+    itself excluded (chosen on the detached positions, in their dtype).
+
+    Parameters
+    ----------
+    pos : Tensor
+        Positions of the atoms of the cell ``(N, 3)`` in Angstrom; they need not lie inside the cell.
+    cell : Tensor
+        Lattice vectors as rows ``(3, 3)``.
+    pbc : Tensor
+        Periodic axes ``(3,)``; an axis with a zero lattice vector counts as aperiodic.
+    reach : float
+        The largest pair distance (Angstrom, exclusive).
+
+    Returns
+    -------
+    tuple of Tensor
+        The atoms ``i`` and ``j`` ``(P,)`` and the integer translations ``n`` ``(P, 3)`` of the pairs, whose
+        vectors are ``pos[j] + n @ cell - pos[i]``, ordered by translation, then ``i``, then ``j``.
+    """
+    x = pos.detach()
+    n = x.shape[0]
+    t = _translations(cell, pbc, reach + _span(x), x.dtype)
+    shifts = t.to(x.dtype) @ cell.detach().to(x.dtype)
+    step, ci, cj = _image_blocks(n)
+    first, second, moves = [], [], []
+    for s in range(0, t.shape[0], step):
+        zero = (t[s:s + step] == 0).all(-1)[:, None, None]
+        for a in range(0, n, ci):
+            for b in range(0, n, cj):
+                v = x[None, None, b:b + cj, :] + shifts[s:s + step, None, None, :] - x[None, a:a + ci, None, :]
+                close = (v * v).sum(-1) < reach * reach                                       # (S, I, J)
+                same = torch.arange(a, min(a + ci, n), device=x.device)[:, None] == \
+                    torch.arange(b, min(b + cj, n), device=x.device)[None, :]
+                k, i, j = (close & ~(zero & same)).nonzero().unbind(1)
+                first.append(i + a)
+                second.append(j + b)
+                moves.append(t[s:s + step][k])
+    if not first:
+        return (torch.zeros(0, dtype=torch.long, device=x.device), torch.zeros(0, dtype=torch.long, device=x.device),
+                torch.zeros((0, 3), dtype=torch.long, device=x.device))
+    return torch.cat(first), torch.cat(second), torch.cat(moves)
+
+
+def nearest_pairs(pos: Tensor, cell: Tensor, pbc: Tensor) -> Tuple[Tensor, Tensor, Tensor]:
+    """Every ordered pair of different atoms of a periodic cell once, at the nearest of its lattice images
+    whatever its distance (chosen on the detached positions, in their dtype).
+
+    Parameters
+    ----------
+    pos : Tensor
+        Positions of the atoms of the cell ``(N, 3)`` in Angstrom; they need not lie inside the cell.
+    cell : Tensor
+        Lattice vectors as rows ``(3, 3)``.
+    pbc : Tensor
+        Periodic axes ``(3,)``; an axis with a zero lattice vector counts as aperiodic.
+
+    Returns
+    -------
+    tuple of Tensor
+        The atoms ``i`` and ``j`` and the integer translations ``n`` of the ``N (N - 1)`` pairs, whose vectors are
+        ``pos[j] + n @ cell - pos[i]``: the pairs ``i < j`` in row order, then the same pairs reversed. Of images
+        at the same distance the first in the order of the translations is taken for ``i < j`` and the opposite
+        one for the reverse pair, so a tie counts once.
+    """
+    x = pos.detach()
+    n = x.shape[0]
+    device = x.device
+    if n < 2:
+        none = torch.zeros(0, dtype=torch.long, device=device)
+        return none, none, torch.zeros((0, 3), dtype=torch.long, device=device)
+    c = cell.detach().to(device, x.dtype)
+    a, b = torch.triu_indices(n, n, 1, device=device)
+    v = x[b] - x[a]
+    # first the translation that takes each separation into the cell, then the nearest image from there: it lies
+    # within twice the length of that separation
+    base = torch.zeros((v.shape[0], 3), dtype=torch.long, device=device)
+    axes = (pbc.to(device).bool() & (c != 0).any(-1)).nonzero().squeeze(-1)
+    if axes.numel() > 0:
+        base[:, axes] = -torch.round(v @ torch.linalg.pinv(c[axes])).to(torch.long)
+    v0 = v + base.to(x.dtype) @ c
+    t = _translations(c, pbc, 2.0 * float(v0.norm(dim=-1).max()) + 1e-6, x.dtype)
+    shifts = t.to(x.dtype) @ c
+    rows = max(1, _IMAGE_BUDGET // (3 * t.shape[0]))
+    best = [((v0[s:s + rows, None, :] + shifts[None, :, :]) ** 2).sum(-1).argmin(-1)
+            for s in range(0, v0.shape[0], rows)]
+    move = base + t[torch.cat(best)]
+    return torch.cat([a, b]), torch.cat([b, a]), torch.cat([move, -move])
+
+
+def _lattice_hh(z: List[int], pos: Tensor, cell: Tensor, pbc: Tensor) -> Tensor:
+    """:func:`hh_repulsion` per atom of a periodic cell: each pair of different hydrogens of the cell once, at its
+    nearest image (:func:`nearest_pairs`), half to each atom; none of a hydrogen with its own images."""
+    out = pos.new_zeros(len(z))
+    hs = [i for i, v in enumerate(z) if v == 1]
+    if len(hs) < 2:
+        return out
+    idx = torch.tensor(hs, dtype=torch.long, device=pos.device)
+    x = pos[idx]
+    i, j, move = nearest_pairs(x, cell, pbc)
+    move = move.to(pos.device, pos.dtype)
+    ops = TorchOps()
+    r = ops.norm(x[i] - (x[j] + move @ cell))
+    return out.index_add(0, idx[i], hh_pairs(ops, r))
+
+
+#: Where the PM7 dispersion of a periodic cell ends (Angstrom); below it each pair term takes the factor
+#: ``1 - exp(-(R - end)^2)``.
+CELL_DISPERSION_END = 6.5
+
+
+def cell_dispersion_switch(r: Tensor) -> Tensor:
+    """The factor ``1 - exp(-(R - 6.5)^2)`` of the PM7 dispersion of a pair at the distance ``r`` (Angstrom) in a
+    periodic cell, zero from 6.5 Angstrom on."""
+    d = r - CELL_DISPERSION_END
+    return torch.where(r < CELL_DISPERSION_END, 1.0 - torch.exp(-(d * d)), torch.zeros_like(r))
+
+
+def _lattice_dispersion(z: List[int], pos: Tensor, cell: Tensor, pbc: Tensor, n_bonds: List[int],
+                        constants: Optional[Tensor], adjacent_cells: bool = True) -> Tensor:
+    """:func:`pm7_dispersion` per atom of a periodic cell: half of every pair of an atom of the cell with another
+    atom of the cell or one of its images closer than :data:`CELL_DISPERSION_END`, times
+    :func:`cell_dispersion_switch`; none with the atom's own images. ``n_bonds`` are the bond counts. With
+    ``adjacent_cells`` a pair counts at its nearest image (:func:`nearest_pairs`) and the images in the cells next
+    to it only (each lattice index within one of the nearest), so wrapping an atom changes nothing."""
+    out = pos.new_zeros(len(z))
+    have = [i for i, v in enumerate(z) if v in _DISP_C6]
+    if len(have) < 2:
+        return out
+    idx = torch.tensor(have, dtype=torch.long, device=pos.device)
+    x = pos[idx]
+    i, j, move = lattice_pairs(x, cell, pbc, CELL_DISPERSION_END)
+    other = i != j
+    if adjacent_cells:
+        ni, nj, centre = nearest_pairs(x, cell, pbc)
+        m = x.shape[0]
+        key = ni * m + nj
+        order = torch.argsort(key)
+        # an atom with its own images has no nearest pair; those rows are dropped already
+        at = order[torch.searchsorted(key[order], i * m + j).clamp(max=key.numel() - 1)]
+        other = other & ((move - centre[at]).abs() <= 1).all(-1)
+    i, j, move = i[other], j[other], move[other]
+    if i.shape[0] == 0:
+        return out
+    dt = np.float32 if pos.dtype == torch.float32 else np.float64
+    c6, nn_, rr = _dispersion_atoms([z[k] for k in have], [n_bonds[k] for k in have], dt)
+    c6ab, r0 = _dispersion_pair_constants(c6, nn_, rr, i.cpu().numpy(), j.cpu().numpy())
+    c6ab = torch.from_numpy(np.ascontiguousarray(c6ab)).to(pos.device)
+    r0 = torch.from_numpy(np.ascontiguousarray(r0)).to(pos.device)
+    ops = TorchOps()
+    r = ops.norm(x[i] - (x[j] + move.to(pos.dtype) @ cell))
+    if constants is None:
+        e = dispersion_pairs(ops, r, r0, c6ab, DISPERSION[1], DISPERSION[2], DISPERSION[0])
+    else:
+        c = constants.to(pos.dtype)
+        e = dispersion_pairs(ops, r, r0, c6ab, c[1], c[2], c[0])
+    # each ordered pair once: half of a pair to each of its atoms
+    return out.index_add(0, idx[i], 0.5 * e * cell_dispersion_switch(r))
+
+
+def _cluster_radii(kind: int, z: List[int]) -> Tuple[float, float]:
+    """The radii (Angstrom) of the image clusters around a cell that the terms of method ``kind`` need: one for
+    the bonded terms (amide torsions, YNE, NSP2, Si-O-H, the short H-H term and the bonds), one for the hydrogen
+    bonds (and the H-H repulsion of PM6-ORG). Each is the reach of its search from the atom that carries the
+    energy plus three bonds, so that the bonds and choices a term reads are those of the crystal."""
+    present = set(z)
+    if any(v not in el.METALS and not el.COVALENT_RADIUS[v] for v in present):
+        raise ValueError("the periodic corrections need the covalent radius of every element of the cell")
+    bond = 2.5 * max([el.COVALENT_RADIUS[v] for v in present if v not in el.METALS] + [0.0])
+    near = 3.0 + 3.0 * bond
+    if kind == 2:
+        hb = 2.0 * max(float(_NP_HB_RADIUS[v]) for v in present)
+        return near, max(near, 9.4 + 3.0 * max(bond, hb))
+    if kind == 3:
+        cov = 3.2 * max(el.COVALENT_RADIUS[v] or 0.0 for v in present)
+        return near, max(near, 6.65 + 3.0 * max(bond, cov))
+    return near, near
+
+
+#: Atoms per evaluation of the terms of a cell. Each runs on a group of the cell's atoms with the atoms that its
+#: searches read, and holds dense distance matrices of this size squared (one atom alone may need more).
+_GROUP_ATOMS = 2048
+#: Edge (Angstrom) of the boxes that order the atoms of a cell along a Z curve, so that neighbors share a group.
+_GROUP_BOX = 2.0
+#: Margin (Angstrom) of the searches that collect the atoms a term reads. A larger set of atoms leaves every value
+#: unchanged, so the margin only has to exceed the round-off of a distance.
+_READ_MARGIN = 0.01
+
+
+def _np_rows(start: np.ndarray, count: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    """The entries of rows kept one after another in a list (row ``r`` holds the ``count[r]`` entries from
+    ``start[r]`` on): the row and the place in the list of every entry, row after row."""
+    owner = np.repeat(np.arange(len(count)), count)
+    return owner, np.arange(len(owner)) - np.repeat(np.cumsum(count) - count, count) + np.repeat(start, count)
+
+
+def _np_close(x: np.ndarray, rows: np.ndarray, cols: np.ndarray,
+              reach: float) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """The pairs of an atom of ``rows`` and an atom of ``cols`` (indices into the positions ``x`` ``(M, 3)``)
+    closer than ``reach``: their places in ``rows`` and in ``cols`` and their distances, ordered by row, then by
+    column; an atom in both is paired with itself. The atoms are sorted into boxes of the edge ``reach`` and each
+    row meets the columns of the boxes around its own, so the cost follows the number of atoms and pairs."""
+    none = np.zeros(0, dtype=np.int64)
+    if len(rows) == 0 or len(cols) == 0:
+        return none, none, np.zeros(0, dtype=x.dtype)
+    xr, xc = x[rows], x[cols]
+    low = np.minimum(xr.min(0), xc.min(0))
+    br = np.floor((xr - low) / reach).astype(np.int64) + 1
+    bc = np.floor((xc - low) / reach).astype(np.int64) + 1
+    # box numbers with room for the neighbors of the outermost boxes
+    w = np.maximum(br.max(0), bc.max(0)) + 2
+    key = (bc[:, 0] * w[1] + bc[:, 1]) * w[2] + bc[:, 2]
+    order = np.argsort(key, kind="stable")
+    key = key[order]
+    first, second, dist = [], [], []
+    for step in np.ndindex(3, 3, 3):
+        b = br + (np.asarray(step) - 1)
+        k = (b[:, 0] * w[1] + b[:, 1]) * w[2] + b[:, 2]
+        lo = np.searchsorted(key, k, "left")
+        a, e = _np_rows(lo, np.searchsorted(key, k, "right") - lo)
+        j = order[e]
+        d = xr[a] - xc[j]
+        r = np.sqrt(d[:, 0] * d[:, 0] + d[:, 1] * d[:, 1] + d[:, 2] * d[:, 2])
+        near = r < reach
+        first.append(a[near])
+        second.append(j[near])
+        dist.append(r[near])
+    a, j, r = np.concatenate(first), np.concatenate(second), np.concatenate(dist)
+    order = np.lexsort((j, a))
+    return a[order], j[order], r[order]
+
+
+def _np_pairs(g: np.ndarray, atom: np.ndarray, m: int) -> Tuple[np.ndarray, np.ndarray]:
+    """The distinct pairs ``(g, atom)`` of atoms below ``m``, ordered by ``g``, then by atom."""
+    key = np.unique(g * m + atom)
+    return key // m, key % m
+
+
+def _np_reads(x: np.ndarray, g: np.ndarray, atom: np.ndarray, radius: np.ndarray,
+              pad: float) -> Tuple[np.ndarray, np.ndarray]:
+    """The atoms that the searches of a term read, as distinct pairs of a center and an atom ordered by center,
+    then by atom: the pairs ``(g, atom)`` (centers numbered from 0, atoms as indices into the positions ``x``
+    ``(M, 3)``), grown three times by the atoms closer to a listed atom than the magnitude of the sum of their
+    ``radius`` plus ``pad`` (three bonds, as the image cluster of a cell allows for)."""
+    if len(g) == 0:
+        return g, atom
+    m = x.shape[0]
+    everyone = np.arange(m)
+    p, q, r = _np_close(x, everyone, everyone, 2.0 * float(np.abs(radius).max()) + pad)
+    bonded = (p != q) & (r < np.abs(radius[p] + radius[q]) + pad)
+    p, q = p[bonded], q[bonded]
+    count = np.bincount(p, minlength=m)
+    start = np.cumsum(count) - count
+    g, atom = _np_pairs(g, atom, m)
+    for _ in range(3):
+        owner, entry = _np_rows(start[atom], count[atom])
+        g, atom = _np_pairs(np.concatenate([g, g[owner]]), np.concatenate([atom, q[entry]]), m)
+    return g, atom
+
+
+def _np_groups(x: np.ndarray, centers: np.ndarray, g: np.ndarray,
+               atom: np.ndarray) -> List[Tuple[np.ndarray, np.ndarray]]:
+    """Groups of the atoms ``centers`` (indices into the positions ``x``) for the terms of a cell: per group the
+    places of its atoms in ``centers`` and the atoms that their searches read (the pairs ``(g, atom)`` of
+    :func:`_np_reads`), both ascending. Centers that read no atom are left out. Neighbors along a Z curve through
+    boxes of the edge ``_GROUP_BOX`` share a group while its atoms number at most ``_GROUP_ATOMS``."""
+    groups: List[Tuple[np.ndarray, np.ndarray]] = []
+    if len(g) == 0:
+        return groups
+    count = np.bincount(g, minlength=len(centers))
+    start = np.cumsum(count) - count
+    box = np.floor(x[centers] / _GROUP_BOX).astype(np.int64)
+    box -= box.min(0)
+    curve = np.zeros(len(centers), dtype=np.int64)
+    for bit in range(int(box.max()).bit_length()):
+        for axis in range(3):
+            curve |= ((box[:, axis] >> bit) & 1) << (3 * bit + axis)
+    # the group (numbered from 1) that holds each atom last
+    held = np.zeros(x.shape[0], dtype=np.int64)
+    members: List[int] = []
+    pieces: List[np.ndarray] = []
+    size = 0
+    for c in np.argsort(curve, kind="stable").tolist():
+        if count[c] == 0:
+            continue
+        mine = atom[start[c]:start[c] + count[c]]
+        fresh = mine[held[mine] != len(groups) + 1]
+        if members and size + len(fresh) > _GROUP_ATOMS:
+            groups.append((np.sort(np.asarray(members)), np.sort(np.concatenate(pieces))))
+            members, pieces, size, fresh = [], [], 0, mine
+        held[fresh] = len(groups) + 1
+        members.append(c)
+        pieces.append(fresh)
+        size += len(fresh)
+    groups.append((np.sort(np.asarray(members)), np.sort(np.concatenate(pieces))))
+    return groups
+
+
+def _hbond_groups(kind: int, zs: List[int], xs: Tensor, own: Tensor, smooth: bool,
+                  tables: Dict[str, Tensor]) -> List[Tuple[np.ndarray, np.ndarray]]:
+    """The groups (:func:`_np_groups`) of the cell's atoms ``own`` (ascending indices into the image cluster
+    ``zs``, ``xs``) for the hydrogen-bond term of method ``kind`` (2 PM7, ``smooth`` or not; 3 H4): the hydrogens
+    with a donor, each with the atoms that its search reads. These are the hydrogen, the heavy atoms within the
+    X-H distance of it (its donors), the heavy atoms within the cutoff of a donor (the acceptors and their images)
+    and the atoms within three bonds of those."""
+    x = _host(xs)
+    zz = np.asarray(zs)
+    centers = own.cpu().numpy()
+    if kind == 2:
+        heavy, r_xh, cutoff = (zz == 7) | (zz == 8), 1.4, 8.0 if smooth else 7.0
+        # the bonding radii of the ends, with the half-width of the switches of the smooth form
+        radius, pad = _NP_HB_RADIUS[zz].astype(x.dtype, copy=False), 0.1 + _READ_MARGIN
+    else:
+        heavy, r_xh, cutoff = (zz == 7) | (zz == 8) | (zz == 16), 1.15, 5.5
+        radius, pad = 1.6 * tables["covalent"].cpu().numpy()[zz].astype(x.dtype, copy=False), _READ_MARGIN
+    heavy = np.nonzero(heavy)[0]
+    hyd = np.nonzero(zz[centers] == 1)[0]
+    h, i, _ = _np_close(x, centers[hyd], heavy, r_xh + _READ_MARGIN)
+    donors = np.unique(i)
+    a, k, _ = _np_close(x, heavy[donors], heavy, cutoff + _READ_MARGIN)
+    count = np.bincount(a, minlength=len(donors))
+    start = np.cumsum(count) - count
+    row = np.searchsorted(donors, i)
+    owner, entry = _np_rows(start[row], count[row])
+    # each hydrogen with itself and the heavy atoms around its donors (a donor is among them)
+    g = np.concatenate([hyd[h], hyd[h[owner]]])
+    atom = np.concatenate([centers[hyd[h]], heavy[k[entry]]])
+    return _np_groups(x, centers, *_np_reads(x, g, atom, radius, pad))
+
+
+def _bonded_groups(zs: List[int], xs: Tensor, own: Tensor, tables: Dict[str, Tensor],
+                   short: bool) -> List[Tuple[np.ndarray, np.ndarray]]:
+    """The groups (:func:`_np_groups`) of the cell's atoms ``own`` (ascending indices into the image cluster
+    ``zs``, ``xs``) for the bonded terms, each atom with the atoms that its terms read: those within three bonds
+    of it (a pair closer than 1.25 times the sum of its bond radii, the widest bond of :func:`bond_topology`) and,
+    with ``short``, the hydrogens within the 1.4 Angstrom of the short H-H term of a hydrogen."""
+    x = _host(xs)
+    zz = np.asarray(zs)
+    centers = own.cpu().numpy()
+    g, atom = np.arange(len(centers)), centers
+    if short:
+        hyd, every = np.nonzero(zz[centers] == 1)[0], np.nonzero(zz == 1)[0]
+        h, j, _ = _np_close(x, centers[hyd], every, 1.4 + _READ_MARGIN)
+        g, atom = np.concatenate([g, hyd[h]]), np.concatenate([atom, every[j]])
+    radius = 1.25 * tables["bond_radius"].cpu().numpy()[zz].astype(x.dtype, copy=False)
+    return _np_groups(x, centers, *_np_reads(x, g, atom, radius, _READ_MARGIN))
+
+
+def _amide_atoms(zs: List[int], xs: Tensor) -> np.ndarray:
+    """The atoms that :func:`peptide_torsion` reads (ascending indices into the positions ``xs``): the carbons with
+    an oxygen and a nitrogen within its C=O and C-N distances, those oxygens and nitrogens, and every atom within
+    its N-X distance of such a nitrogen. On these atoms alone, in this order, the term has the values that it has
+    on all the atoms."""
+    x = _host(xs)
+    zz = np.asarray(zs)
+    carbon, oxygen, nitrogen = np.nonzero(zz == 6)[0], np.nonzero(zz == 8)[0], np.nonzero(zz == 7)[0]
+    co, o, _ = _np_close(x, carbon, oxygen, 1.3 + _READ_MARGIN)
+    cn, n, _ = _np_close(x, carbon, nitrogen, 1.6 + _READ_MARGIN)
+    both = np.intersect1d(co, cn)
+    o, n = o[np.isin(co, both)], np.unique(n[np.isin(cn, both)])
+    near = _np_close(x, nitrogen[n], np.arange(len(zz)), 1.7 + _READ_MARGIN)[1]
+    return np.unique(np.concatenate([carbon[both], oxygen[o], nitrogen[n], near]))
+
+
+def _cluster_torsions(zs: List[int], xs: Tensor, own: Tensor, barrier: float) -> Tensor:
+    """:func:`peptide_torsion` of the cell's atoms ``own`` (indices into the image cluster ``zs``, ``xs``),
+    evaluated on the atoms that it reads (:func:`_amide_atoms`) in the order of the cluster: the values of the
+    whole cluster at a cost that follows the number of amide groups."""
+    out = xs.new_zeros(own.shape[0])
+    if barrier == 0.0:
+        return out
+    sub = _amide_atoms(zs, xs)
+    if len(sub) == 0:
+        return out
+    index = torch.from_numpy(sub).to(xs.device)
+    e = peptide_torsion([zs[i] for i in sub.tolist()], xs[index], barrier)
+    return xs.new_zeros(len(zs)).index_add(0, index, e)[own]
+
+
+def _cluster_hbonds(kind: int, zs: List[int], xs: Tensor, own: Tensor, cell_atom: List[int],
+                    tables: Dict[str, Tensor], hbond: Optional[Tensor], smooth_hbond: bool,
+                    smooth_torsion: bool) -> Tensor:
+    """The hydrogen-bond terms of the cell's atoms ``own`` (ascending indices into the image cluster ``zs``,
+    ``xs``, whose atoms are or image the cell's atoms ``cell_atom``): PM7's (``kind`` 2) or PM6-ORG's H4 (``kind``
+    3), each acceptor at the image of its atom nearest to the donor. They go to hydrogens, and the bonds of a group
+    of the cell's hydrogens alone are searched, on the atoms that the search reads (:func:`_hbond_groups`) in the
+    order of the cluster: the values of the whole cluster at a cost that follows the number of hydrogens."""
+    out = xs.new_zeros(own.shape[0])
+    centers = own.cpu().numpy()
+    for slot, sub in _hbond_groups(kind, zs, xs, own, smooth_hbond, tables):
+        members = sub.tolist()
+        z_sub, ids = [zs[i] for i in members], [cell_atom[i] for i in members]
+        x_sub = xs[torch.from_numpy(sub).to(xs.device)]
+        at = np.searchsorted(sub, centers[slot])
+        if kind == 2:
+            e = pm7_hbond(z_sub, x_sub, tables, hbond, smooth_hbond, smooth_torsion, ids, at.tolist())
+        else:
+            e = h4_hbond(z_sub, x_sub, tables, ids, at.tolist())
+        out = out.index_add(0, torch.from_numpy(slot).to(xs.device), e[torch.from_numpy(at).to(xs.device)])
+    return out
+
+
+def _cluster_bonded(kind: int, zs: List[int], xs: Tensor, own: Tensor, tables: Dict[str, Tensor],
+                    yne: Optional[Tensor], smooth_yne: bool,
+                    hh_short: Optional[Tensor]) -> Tuple[Tensor, Tensor, Tensor, List[int]]:
+    """The bonded terms of the cell's atoms ``own`` (ascending indices into the image cluster ``zs``, ``xs``) of
+    method ``kind``: the acetylenic term (``kind`` 1 to 3), the NSP2 (``kind`` 1) or Si-O-H (``kind`` 2) term
+    and the short H-H term (with ``hh_short``), each ``(len(own),)`` (zero where absent), and the bond counts.
+    Those of a group of the cell's atoms are evaluated on the atoms that their searches read
+    (:func:`_bonded_groups`) in the order of the cluster: the values of the whole cluster at a cost that follows
+    the number of atoms."""
+    m = own.shape[0]
+    triple, extra, short = xs.new_zeros(m), xs.new_zeros(m), xs.new_zeros(m)
+    counts = [0] * m
+    if kind == 0 and hh_short is None:
+        return triple, extra, short, counts
+    centers = own.cpu().numpy()
+    for members, sub in _bonded_groups(zs, xs, own, tables, hh_short is not None):
+        z_sub, x_sub = [zs[i] for i in sub.tolist()], xs[torch.from_numpy(sub).to(xs.device)]
+        at = torch.from_numpy(np.searchsorted(sub, centers[members])).to(xs.device)
+        slot = torch.from_numpy(members).to(xs.device)
+        if kind != 0:
+            bonds = bond_topology(z_sub, x_sub, tables)
+            triple = triple.index_add(0, slot, yne_correction(z_sub, x_sub, bonds, yne, smooth_yne)[at])
+            if kind == 1:
+                extra = extra.index_add(0, slot, nsp2_correction(z_sub, x_sub, bonds)[at])
+            if kind == 2:
+                extra = extra.index_add(0, slot, si_o_h_correction(z_sub, x_sub, bonds)[at])
+            for s, a in zip(slot.tolist(), at.tolist()):
+                counts[s] = len(bonds[a])
+        if hh_short is not None:
+            short = short.index_add(0, slot, hh_short_correction(z_sub, x_sub, hh_short)[at])
+    return triple, extra, short, counts
+
+
+def periodic_corrections(kind: int, z: List[int], pos: Tensor, cell: Tensor, pbc: Tensor,
+                         tables: Dict[str, Tensor], peptide_barrier: float, yne: Optional[Tensor] = None,
+                         dispersion: Optional[Tensor] = None, hbond: Optional[Tensor] = None,
+                         smooth_yne: bool = False, smooth_hbond: bool = False, smooth_torsion: bool = False,
+                         hh_short: Optional[Tensor] = None, adjacent_cells: bool = True) -> Tensor:
+    """The corrections of :func:`structure_corrections` per atom of a periodic cell (kcal/mol).
+
+    Their sum is the correction energy per cell: every term of the crystal counts once, with its bonds, groups
+    and partners read through the lattice, so a molecule may cross the faces of the cell. Each term runs on the
+    cell's atoms and their images within the reach of its search plus three bonds, and the values of the cell's
+    own atoms are kept. A term's energy goes to one of its atoms (the amide nitrogen, the hydrogen of a hydrogen
+    bond, the later carbon of an acetylenic bond) or half to each atom of a pair. The images are ordered by atom
+    and then by lattice translation, so a choice made by atom order is the same for every copy.
+
+    The dispersion, hydrogen-bond and H-H repulsion terms leave out an atom's own images. A hydrogen bond (PM7 and
+    H4) takes its acceptor at the image of that atom nearest to the donor (every image at that distance). The PM7
+    dispersion of a cell counts the pairs of different atoms at every image closer than 6.5 Angstrom, each term
+    times ``1 - exp(-(R - 6.5)^2)`` (:func:`cell_dispersion_switch`); with ``adjacent_cells`` a pair counts at its
+    nearest image and in the cells next to it only (each lattice index within one), as in MOPAC for a pair whose
+    nearest image is in the cell itself. The H-H repulsion of PM6-ORG counts each
+    pair of different hydrogens once, at its nearest image (:func:`nearest_pairs`). The bonded and hydrogen-bond
+    terms run on groups of the cell's atoms, each with the atoms and images that its searches read, so their cost
+    follows the number of atoms and their memory stays bounded in large cells.
+
+    Parameters
+    ----------
+    kind : int
+        The method: 0 PM3, 1 PM6, 2 PM7, 3 PM6-ORG (without its D3 term).
+    z : list of int
+        Atomic numbers of the atoms of the cell.
+    pos : Tensor
+        Their positions ``(N, 3)`` in Angstrom; they need not lie inside the cell.
+    cell : Tensor
+        Lattice vectors as rows ``(3, 3)``; the energy is differentiable in them (stress).
+    pbc : Tensor
+        Periodic axes ``(3,)``; one, two or three.
+    tables : dict of str to Tensor
+        The element data of :func:`correction_tables`.
+    peptide_barrier, yne, dispersion, hbond, smooth_yne, smooth_hbond, smooth_torsion, hh_short : float, Tensor or bool
+        As in :func:`structure_corrections`.
+    adjacent_cells : bool, optional
+        Whether the PM7 dispersion of a pair keeps to its nearest image and the cells next to it (default) or
+        counts every image within its range.
+
+    Returns
+    -------
+    Tensor
+        Per-atom corrections ``(N,)``.
+    """
+    if len(z) == 0:
+        return pos.new_zeros(0)
+    cell = cell.to(pos.dtype)
+    near_radius, wide_radius = _cluster_radii(kind, z)
+    atom, move, dist = _image_cluster(pos, cell, pbc, wide_radius)
+    xs = pos[atom] + move.to(pos.dtype) @ cell
+    cell_atom = atom.tolist()
+    zs = [z[a] for a in cell_atom]
+    home = (move == 0).all(-1)
+    inner = (dist <= near_radius).nonzero().squeeze(-1)
+    xn, zn = xs[inner], [zs[k] for k in inner.tolist()]
+    own_near, own = home[inner].nonzero().squeeze(-1), home.nonzero().squeeze(-1)
+    triple, extra, short, n_bonds = _cluster_bonded(kind, zn, xn, own_near, tables, yne, smooth_yne, hh_short)
+    # the amide torsions run on every amide group of the cluster together: a nitrogen counts once, for the first
+    # carbon (in atom order) that takes it, so its value follows the choices of the other carbons along a chain of
+    # amides
+    if kind == 0:
+        out = _cluster_torsions(zn, xn, own_near, peptide_barrier)
+    else:
+        barrier = 2.5 if kind == 1 else (3.1595 if kind == 2 else 0.0)
+        out = _cluster_torsions(zn, xn, own_near, barrier) + triple
+        if kind in (1, 2):
+            out = out + extra
+        if kind == 2:
+            out = out + _lattice_dispersion(z, pos, cell, pbc, n_bonds, dispersion, adjacent_cells) \
+                + _cluster_hbonds(2, zs, xs, own, cell_atom, tables, hbond, smooth_hbond, smooth_torsion)
+        if kind == 3:
+            out = out + _cluster_hbonds(3, zs, xs, own, cell_atom, tables, None, False, False) \
+                + _lattice_hh(z, pos, cell, pbc)
+    if hh_short is not None:
+        out = out + short
     return out

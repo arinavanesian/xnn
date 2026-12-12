@@ -4,7 +4,15 @@ import pytest
 import torch
 from torch import nn
 
-from float64_guard import Float64Recorder, assert_no_float64, float64_ops
+from float64_guard import (
+    NARROW,
+    Float64Recorder,
+    assert_no_float32,
+    assert_no_float64,
+    dtype_ops,
+    float32_ops,
+    float64_ops,
+)
 from xnn.common.config import from_dict
 from xnn.common.data import structure_to_graph
 from xnn.common.deploy import TorchScriptPotential
@@ -72,6 +80,25 @@ def test_recorder_names_the_float64_ops():
     with Float64Recorder() as rec:
         (x * 2).sum()
     assert rec.found == []
+
+
+def test_recorder_names_the_ops_of_any_dtypes():
+    """The same recorder lists the ops with an output of any given dtypes: those narrower than float64 in a
+    float64 computation (float32, float16 and bfloat16), with allowed prefixes passed over."""
+    x = torch.ones(3, dtype=torch.float64)
+    _, found = float32_ops(lambda t: (t.float() * 2).sum(), x)
+    assert "aten.mul.Tensor" in found and "aten._to_copy.default" in found
+    for narrow in (torch.float16, torch.bfloat16):
+        assert float32_ops(x.to, narrow)[1] == ["aten._to_copy.default"]
+    assert float32_ops(lambda t: t.float(), x, allow=("aten._to_copy",))[1] == []
+    with pytest.raises(AssertionError, match="float32 operations"):
+        assert_no_float32(lambda t: t.float(), x)
+    assert float(assert_no_float32(lambda t: (t * 2).sum(), x)) == 6.0
+    _, found = dtype_ops((torch.int64,), lambda t: t.long() + 1, x)
+    assert "aten._to_copy.default" in found and any(name.startswith("aten.add") for name in found)
+    # an output without values holds no arithmetic
+    assert float32_ops(lambda t: t[:0].float(), x)[1] == []
+    assert set(NARROW) == {torch.float32, torch.float16, torch.bfloat16}
 
 
 def test_config_key_is_recorded_and_applied():

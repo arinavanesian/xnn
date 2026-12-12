@@ -2,7 +2,10 @@
 
 Each family (NDDO, OMx, GFN-xTB, DFTB) is run under the float64 guard on its reference and CPU fast paths, in its
 training double backward and as a TorchScript export, and compared with the float64 model. The NumPy host code,
-which the guard does not see, is traced for float64 arrays.
+which the guard does not see, is traced for float64 arrays. The periodic cells of the NDDO methods are checked in
+both directions, with the image sums cut off and as Ewald sums: a pure float32 cell makes no float64 tensor or
+host array in its energy, forces and stress, and a float64 cell none of a narrower precision; the corrections of
+a cell choose their images and atoms in the dtype of the positions.
 """
 import sys
 
@@ -10,11 +13,26 @@ import numpy as np
 import pytest
 import torch
 
-from float64_guard import assert_no_float64, float64_ops
+from float64_guard import assert_no_float32, assert_no_float64, float64_ops
 from xnn.common.data import collate, structure_to_graph
 from xnn.common.models import ForceStressOutput, hessian
 from xnn.common.models.base import set_pure_float32
-from xnn.sqmnn.models import ODM2, ODM3, OM2, OM3, PM3, PM6, PM6ORG, PM7, omx_cpp, omx_host, scf, scf_cpp, scf_host
+from xnn.sqmnn.models import (
+    ODM2,
+    ODM3,
+    OM2,
+    OM3,
+    PM3,
+    PM6,
+    PM6ORG,
+    PM7,
+    corrections,
+    omx_cpp,
+    omx_host,
+    scf,
+    scf_cpp,
+    scf_host,
+)
 
 EPS = float(torch.finfo(torch.float32).eps)
 # tables made once from host data are float64 before their cast
@@ -23,6 +41,15 @@ WATER = (np.array([[0.0, 0.0, 0.12], [0.0, 0.76, -0.47], [0.05, -0.75, -0.49]]),
 FORMAMIDE = (np.array([[0, 0.42, 0], [1.2, 0.5, 0.02], [-0.72, -0.73, 0], [-0.55, 1.36, 0.01],
                        [-1.73, -0.69, 0.05], [-0.27, -1.63, -0.03]]), [6, 8, 7, 1, 1, 1])
 METHYL = (np.array([[0.0, 0.0, 0.05], [1.08, 0.0, 0.0], [-0.54, 0.935, 0.0], [-0.54, -0.935, 0.02]]), [6, 1, 1, 1])
+# two waters with a hydrogen bond, in a skewed cell smaller than the range of the image sums below
+WATERS = (np.array([[0.0, 0.0, 0.12], [0.0, 0.76, -0.47], [0.05, -0.75, -0.49],
+                    [2.9, 0.3, 0.1], [3.4, 1.0, -0.3], [3.5, -0.6, 0.4]]), [8, 1, 1, 8, 1, 1])
+SKEWED_CELL = np.array([[6.2, 0.0, 0.0], [0.4, 6.6, 0.0], [-0.3, 0.5, 7.1]])
+# formamide and a water in a cell small enough for amide, hydrogen-bond and dispersion terms across its faces; no
+# pair of atoms lies half a lattice vector apart, where two images would be equally near
+CRYSTAL = (np.vstack([FORMAMIDE[0], WATER[0] + np.array([3.0, 2.7, 3.3])]), FORMAMIDE[1] + WATER[1])
+CRYSTAL_CELL = np.diag([6.2, 5.8, 6.5])
+LATTICE_CUTOFF = 9.0
 NDDO_METHODS = (PM3, PM6, PM6ORG, PM7)
 OMX_METHODS = (OM2, OM3, ODM2, ODM3)
 
@@ -51,15 +78,16 @@ def _batch(*graphs):
     return collate(list(graphs))
 
 
-def numpy_float64(fn, *args, roots=("/xnn/sqmnn/", "/xnn/hybnn/"), **kwargs):
-    """Run ``fn`` and return its result and the ``(file, function, name)`` of the float64 NumPy values bound to
-    locals of the host code under ``roots`` (the part of a model the tensor guard does not see)."""
+def numpy_dtypes(dtypes, fn, *args, roots=("/xnn/sqmnn/", "/xnn/hybnn/"), **kwargs):
+    """Run ``fn`` and return its result and the ``(file, function, name)`` of the NumPy values of one of
+    ``dtypes`` bound to locals of the host code under ``roots`` (the part of a model the tensor guard does not
+    see)."""
     found = set()
 
     def local(frame, event, arg):
         if event in ("line", "return"):
             for name, v in frame.f_locals.items():
-                if isinstance(v, (np.ndarray, np.floating)) and v.dtype == np.float64:
+                if isinstance(v, (np.ndarray, np.floating)) and v.dtype in dtypes:
                     found.add((frame.f_code.co_filename.rsplit("/", 1)[-1], frame.f_code.co_name, name))
         return local
 
@@ -73,6 +101,17 @@ def numpy_float64(fn, *args, roots=("/xnn/sqmnn/", "/xnn/hybnn/"), **kwargs):
     finally:
         sys.settrace(previous)
     return result, sorted(found)
+
+
+def numpy_float64(fn, *args, roots=("/xnn/sqmnn/", "/xnn/hybnn/"), **kwargs):
+    """Run ``fn`` and return its result and the ``(file, function, name)`` of the float64 NumPy values bound to
+    locals of the host code under ``roots`` (the part of a model the tensor guard does not see)."""
+    return numpy_dtypes((np.float64,), fn, *args, roots=roots, **kwargs)
+
+
+def numpy_float32(fn, *args, roots=("/xnn/sqmnn/", "/xnn/hybnn/"), **kwargs):
+    """:func:`numpy_float64` for the NumPy values narrower than float64 (float32 and float16)."""
+    return numpy_dtypes((np.float32, np.float16), fn, *args, roots=roots, **kwargs)
 
 
 def _pure(model):
@@ -135,6 +174,133 @@ def test_nddo_float32_batch_with_an_open_shell():
     tol = 2.0 * EPS * _magnitude(ref)
     assert float((out["energy"].double() - ref["energy"]).abs().max()) < tol
     assert float((out["forces"].double() - ref["forces"]).abs().max()) < tol
+
+
+def _cell(cls, lattice_sum, pure):
+    """A model of periodic cells with a short range of its image sums, every run from a cold start: pure float32,
+    or float64."""
+    model = cls(lattice_sum=lattice_sum, lattice_cutoff=LATTICE_CUTOFF, reuse_density=False)
+    return ForceStressOutput(set_pure_float32(model.float()) if pure else model, compute_stress=True)
+
+
+def _cell_graph(dtype):
+    return _batch(_graph(*WATERS, dtype, cell=SKEWED_CELL))
+
+
+def _other_precision(dtype):
+    """The tensor check and the host array tracer for a computation in ``dtype``: no float64 in float32, nothing
+    narrower in float64."""
+    return (assert_no_float64, numpy_float64) if dtype == torch.float32 else (assert_no_float32, numpy_float32)
+
+
+@pytest.mark.parametrize("lattice_sum", ["cutoff", "ewald"])
+@pytest.mark.parametrize("cls", NDDO_METHODS)
+def test_cell_runs_in_float32(cls, lattice_sum):
+    """A pure float32 cell makes no float64 tensor or host array in its energy, forces and stress, which agree
+    with the float64 cell within the round-off of the summed terms."""
+    wrapped = _cell(cls, lattice_sum, True)
+    wrapped(_cell_graph(torch.float32))                                  # the constant tables
+    out, found = numpy_float64(assert_no_float64, wrapped, _cell_graph(torch.float32))
+    assert not found
+    _check_float32(out)
+    assert wrapped.model.computes_in_float64 is False
+    ref = _cell(cls, lattice_sum, False)(_cell_graph(torch.float64))
+    tol = 50.0 * EPS * _magnitude(ref)
+    assert abs(float(out["energy"][0]) - float(ref["energy"][0])) < tol
+    assert float((out["forces"].double() - ref["forces"]).abs().max()) < tol
+    # the strain derivative (the stress times the volume) sums the terms of the forces times their distances
+    volume = abs(float(np.linalg.det(SKEWED_CELL)))
+    edge = float(np.linalg.norm(SKEWED_CELL, axis=1).max())
+    assert float((out["stress"].double() - ref["stress"]).abs().max()) * volume < tol * edge
+
+
+@pytest.mark.parametrize("lattice_sum", ["cutoff", "ewald"])
+@pytest.mark.parametrize("cls", NDDO_METHODS)
+def test_cell_runs_in_float64(cls, lattice_sum):
+    """A float64 cell makes no tensor or host array of a narrower precision in its energy, forces and stress,
+    whatever the default dtype."""
+    wrapped = _cell(cls, lattice_sum, False)
+    wrapped(_cell_graph(torch.float64))                                  # the constant tables
+    out, found = numpy_float32(assert_no_float32, wrapped, _cell_graph(torch.float64))
+    assert not found
+    for key, v in out.items():
+        if isinstance(v, torch.Tensor) and v.is_floating_point():
+            assert v.dtype == torch.float64, key
+    assert wrapped.model.computes_in_float64 is True
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64], ids=["float32", "float64"])
+@pytest.mark.parametrize("kind", [0, 1, 2, 3])
+def test_cell_corrections_take_the_dtype_of_the_positions(kind, dtype):
+    """The corrections of a cell (0 PM3, 1 PM6, 2 PM7, 3 PM6-ORG, each with the short H-H term) choose their
+    images and atoms and compute in the dtype of the positions, derivatives included: no tensor or host array of
+    the other precision, and in float32 the values of float64 to single precision."""
+    pos, z = CRYSTAL
+    pbc = torch.tensor([True, True, True])
+
+    def terms(dt):
+        tables = corrections.correction_tables(torch.device("cpu"), dt)
+        short = torch.tensor(corrections.HH_SHORT, dtype=dt)
+        x = torch.as_tensor(pos, dtype=dt).requires_grad_()
+        cell = torch.as_tensor(CRYSTAL_CELL, dtype=dt).requires_grad_()
+
+        def run():
+            e = corrections.periodic_corrections(kind, z, x, cell, pbc, tables, 7.1853, hh_short=short)
+            return e, torch.autograd.grad(e.sum(), [x, cell])
+        return run
+
+    check, trace = _other_precision(dtype)
+    run = terms(dtype)
+    run()                                                                # the constant tables
+    (e, grads), found = trace(check, run, roots=("/xnn/sqmnn/",))
+    assert not found
+    assert e.dtype == dtype and all(g.dtype == dtype for g in grads) and float(e.abs().sum()) > 0.0
+    if dtype == torch.float32:
+        torch.testing.assert_close(e.double(), terms(torch.float64)()[0], rtol=1e-4, atol=1e-4)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64], ids=["float32", "float64"])
+def test_cell_selections_take_the_dtype_of_the_positions(dtype):
+    """The image searches of a cell's corrections and the host searches of the atoms that a term reads compute in
+    the dtype of the positions. In float32 the nearest image of every pair is that of float64, and so is every
+    pair and image clear of the edge of its range by more than the round-off of a distance."""
+    pos, z = CRYSTAL
+    pbc = torch.tensor([True, True, True])
+    x64, cell64 = torch.as_tensor(pos, dtype=torch.float64), torch.as_tensor(CRYSTAL_CELL, dtype=torch.float64)
+    x, cell = x64.to(dtype), cell64.to(dtype)
+    tables = corrections.correction_tables(torch.device("cpu"), dtype)
+
+    def searches():
+        cluster = corrections._image_cluster(x, cell, pbc, 8.0)
+        xs = x[cluster[0]] + cluster[1].to(dtype) @ cell
+        zs = [z[a] for a in cluster[0].tolist()]
+        own = (cluster[1] == 0).all(-1).nonzero().squeeze(-1)
+        groups = [corrections._hbond_groups(2, zs, xs, own, False, tables),
+                  corrections._hbond_groups(3, zs, xs, own, False, tables),
+                  corrections._bonded_groups(zs, xs, own, tables, True)]
+        close = corrections._np_close(xs.numpy(), own.numpy(), np.arange(len(zs)), 2.5)
+        return (cluster, corrections.lattice_pairs(x, cell, pbc, 6.5), corrections.nearest_pairs(x, cell, pbc),
+                groups, corrections._amide_atoms(zs, xs), close)
+
+    check, trace = _other_precision(dtype)
+    (cluster, pairs, nearest, groups, amide, close), found = trace(check, searches, roots=("/xnn/sqmnn/",))
+    assert not found
+    assert cluster[2].dtype == dtype and close[2].dtype == (np.float32 if dtype == torch.float32 else np.float64)
+    assert all(len(g) > 0 for g in groups) and len(amide) > 0 and len(close[0]) > 0
+    assert corrections._np_close(x.numpy(), np.arange(0), np.arange(len(z)), 2.5)[2].dtype == close[2].dtype
+    if dtype == torch.float64:
+        return
+
+    def rows(*columns):
+        return set(zip(*[c.tolist() if c.dim() == 1 else map(tuple, c.tolist()) for c in columns]))
+
+    for mine, theirs in zip(nearest, corrections.nearest_pairs(x64, cell64, pbc)):
+        assert torch.equal(mine, theirs)
+    margin = 1e-4
+    assert rows(*corrections.lattice_pairs(x64, cell64, pbc, 6.5 - margin)) <= rows(*pairs) \
+        <= rows(*corrections.lattice_pairs(x64, cell64, pbc, 6.5 + margin))
+    assert rows(*corrections._image_cluster(x64, cell64, pbc, 8.0 - margin)[:2]) <= rows(*cluster[:2]) \
+        <= rows(*corrections._image_cluster(x64, cell64, pbc, 8.0 + margin)[:2])
 
 
 def test_nddo_float32_training_double_backward():
@@ -445,3 +611,32 @@ def test_nddo_float32_on_a_gpu(cls, use_fast):
     tol = 2.0 * EPS * _magnitude(ref)
     assert abs(float(out["energy"]) - float(ref["energy"])) < tol
     assert float((out["forces"].double().cpu() - ref["forces"]).abs().max()) < tol
+
+
+def test_float32_sums_keep_cancelling_digits():
+    """The split sums of the energy outputs keep the digits that large cancelling float32 terms lose."""
+    from xnn.sqmnn.models import core
+
+    gen = torch.Generator().manual_seed(3)
+    big = 1e4 * torch.rand(2000, generator=gen, dtype=torch.float64)
+    values64 = torch.cat([big, -big + torch.rand(2000, generator=gen, dtype=torch.float64)])
+    index = torch.arange(4000) % 2000 % 3                                # each pair cancels in one slot
+    order = torch.randperm(4000, generator=gen)
+    values64, index = values64[order], index[order]
+    ref = torch.zeros(3, dtype=torch.float64).index_add(0, index, values64.float().double())
+    values = values64.float().requires_grad_(True)
+    out = core._segment_sum(values, index, 3)
+    assert out.dtype == torch.float32
+    assert float(((out.double() - ref).abs() / ref.abs()).max()) < 16 * EPS
+    plain = torch.zeros(3, dtype=torch.float32).index_add(0, index, values.detach())
+    assert float(((plain.double() - ref).abs() / ref.abs()).max()) > 100 * EPS
+    weights = torch.tensor([1.0, -2.0, 3.0], dtype=torch.float32)
+    (grad,) = torch.autograd.grad((out * weights).sum(), values)
+    assert torch.equal(grad, weights[index])
+    torch.testing.assert_close(core._segment_sum(values64, index, 3), torch.zeros(3, dtype=torch.float64)
+                               .index_add(0, index, values64), rtol=0.0, atol=0.0)
+    assert float(core._abs_max(values[:0])) == 0.0
+    high, low = core._split(torch.zeros(4), torch.tensor(0.0))
+    assert torch.equal(high, torch.zeros(4)) and torch.equal(low, torch.zeros(4))
+    scripted = torch.jit.script(core._segment_sum)
+    assert torch.equal(scripted(values.detach(), index, 3), out.detach())

@@ -20,5 +20,7 @@ correction_constants: {}  # values of correction constants, also where trainable
 bond_order_terms: {}      # energy switched on by the Wiberg bond index of atom pairs, per element pair: [energy in kcal/mol, W_lo, W_hi] or [energy, W_lo, W_hi, R_on, R_off], e.g. {C-C: [11.09, 2.20, 2.65]}
 bond_order_cutoff: [1.40, 1.65]  # distances (Angstrom) where the bond-order terms start and finish switching off
 resonance_overlap: {}     # factors kappa of the p resonance integrals beta (1 + kappa S) per element pair: kappa_pi or [kappa_pi, kappa_sigma], e.g. {C-C: -0.10}
+lattice_sum: cutoff       # periodic cells (Gamma point): cutoff = real-space sums that end at lattice_cutoff, as MOPAC (the energy depends on the cell's size and shape); ewald = electrostatics summed to infinity (three periodic axes), for fits on crystals
+lattice_cutoff: 30.0      # range of the real-space sums of a periodic cell (Angstrom); 30 matches MOPAC
 use_fast: auto            # fast path for recurring batch compositions: CUDA graphs on a GPU, compiled kernels for large molecules on several CPU threads; auto (where it is faster), true, false
 pure_float32: false       # float32 models: every step in float32, energy sums included (false: float64 sums)

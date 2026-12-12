@@ -5,7 +5,7 @@ from typing import Optional, Sequence, Tuple
 import torch
 from torch import Tensor, nn
 
-from .ops import make_activation
+from .ops import make_activation, safe_norm
 
 
 class GatedEquivariantBlock(nn.Module):
@@ -68,7 +68,7 @@ class GatedEquivariantBlock(nn.Module):
         """
         parts = torch.split(self.lin_v(v), [self.n_norm, self.n_out_v], dim=-1)
         v1, v2 = parts[0], parts[1]
-        x = self.net(torch.cat([s, torch.linalg.norm(v1, dim=1)], dim=-1))
+        x = self.net(torch.cat([s, safe_norm(v1, dim=1)], dim=-1))
         s_out, gate = x[:, :self.n_out_s], x[:, self.n_out_s:]
         v_out = gate.unsqueeze(1) * v2
         if self.scalar_activation:

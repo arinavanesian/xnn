@@ -314,13 +314,17 @@ def test_original_et_is_discontinuous_at_the_cutoff():
 
 
 def test_isolated_atoms_have_finite_gradients():
+    """An atom without neighbors keeps zero vectors; the force loss of a batch holding one stays finite."""
     model = ForceStressOutput(_small())
-    g = structure_to_graph({"pos": [[0.0, 0.0, 0.0], [20.0, 0.0, 0.0]],
-                            "atomic_numbers": [8, 1]}, 5.0)
-    out = model(g)
-    out["energy"].sum().backward()
-    assert torch.isfinite(out["forces"]).all()
-    assert all(torch.isfinite(p.grad).all() for p in model.parameters() if p.grad is not None)
+    lone = structure_to_graph({"pos": [[0.0, 0.0, 0.0], [20.0, 0.0, 0.0]], "atomic_numbers": [8, 1]}, 5.0)
+    mixed = structure_to_graph({"pos": [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [9.0, 0.0, 0.0]],
+                                "atomic_numbers": [8, 1, 6]}, 5.0)
+    for g in (lone, collate([_graph(n=5, seed=1), mixed])):
+        model.zero_grad()
+        out = model(g)
+        (out["energy"].sum() + (out["forces"] ** 2).sum()).backward()
+        assert torch.isfinite(out["forces"]).all()
+        assert all(torch.isfinite(p.grad).all() for p in model.parameters() if p.grad is not None)
 
 
 def test_size_extensivity_and_batching():

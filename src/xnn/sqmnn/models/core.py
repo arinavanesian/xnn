@@ -5,7 +5,7 @@ integral build and the core Hamiltonian, the core-core terms of each method, the
 counts and the energy outputs. Tables that depend only on the parameters and the elements (derived quantities,
 pair tables, constants) are made outside.
 """
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import torch
 from torch import Tensor
@@ -44,6 +44,36 @@ def make_plan(z: Tensor, batch: Tensor, n_struct: int, lookup: Tensor, n_orb_el:
     layout = Layout(n_struct, n_basis, k, batch, ao, pa, pb, valid, group_min_pairs)
     layout.pair_groups()
     return ea, n_orb, k, pa, pb, layout, has, valid
+
+
+def periodic_structures(data: Any) -> Optional[Tensor]:
+    """The structures of a batch with a periodic cell ``(B,)``: a periodic axis and lattice vectors that are not
+    all zero (the molecules of a batch with cells carry a zero cell); ``None`` for a batch without cells."""
+    cell = getattr(data, "cell", None)
+    pbc = getattr(data, "pbc", None)
+    if cell is None or pbc is None:
+        return None
+    return (pbc.reshape(pbc.shape[0], -1).any(-1).to(cell.device)
+            & (cell.reshape(cell.shape[0], -1).abs() > 0).any(-1))
+
+
+def require_molecular(data: Any, family: str) -> None:
+    """Raise if a structure of the batch carries a periodic cell.
+
+    A molecular method has no lattice sums, so it would return the energy of the atoms in the cell
+    alone and a stress that is only their virial divided by the cell volume. The exported forms
+    refuse such a structure as well.
+
+    Parameters
+    ----------
+    data : AtomicGraph
+        The batch to check.
+    family : str
+        The method family named in the message, for example ``"an NDDO model"``.
+    """
+    periodic = periodic_structures(data)
+    if periodic is not None and bool(periodic.any()):
+        raise ValueError(f"{family} evaluates molecules: periodic cells are not supported")
 
 
 def table_key(ka: int, kb: int, general: bool) -> str:
@@ -460,10 +490,37 @@ def initial_guess(occ_ref: Tensor, ea: Tensor, shells: Tensor, has: Tensor, batc
     return layout.scatter(torch.diag_embed(diag), torch.zeros((n_pairs, k, k), dtype=dtype, device=device))
 
 
+def _abs_max(x: Tensor) -> Tensor:
+    """The largest absolute value of ``x`` (zero when empty), outside the derivatives."""
+    if x.numel() == 0:
+        return torch.zeros(1, dtype=x.dtype, device=x.device).squeeze(0)
+    return x.detach().abs().amax()
+
+
+def _split(x: Tensor, bound: Tensor) -> Tuple[Tensor, Tensor]:
+    """``x`` as ``high + low`` (the error-free split of Rump, Ogita and Oishi): ``high`` on a power-of-two grid on
+    which float32 sums of terms whose absolute values add up to at most ``bound`` are exact in any order, ``low``
+    the remainder, below the grid spacing. The derivatives pass through ``high``."""
+    sigma = torch.exp2(torch.ceil(torch.log2(bound)) + 1.0)
+    high = (x + sigma) - sigma
+    return high, x - high
+
+
+def _segment_sum(values: Tensor, index: Tensor, n: int) -> Tensor:
+    """The sums of ``values`` into ``n`` slots by ``index``; in float32 with the round-off of each sum rather than
+    that of its largest partial sum (see :func:`_split`)."""
+    out = torch.zeros(n, dtype=values.dtype, device=values.device)
+    if values.dtype != torch.float32:
+        return out.index_add(0, index, values)
+    high, low = _split(values, _abs_max(values) * values.shape[0])
+    return out.index_add(0, index, high) + out.index_add(0, index, low)
+
+
 def energy_outputs(layout: Layout, H: Tensor, W1: Tensor, W2: Tensor, P: Tensor, uhf: bool, e_core_pair: Tensor,
                    pa: Tensor, pb: Tensor, batch: Tensor, n_struct: int, eisol: Tensor, atom_heat: Tensor,
                    corr: Tensor, bond_order: Optional[BondOrder] = None, homo_vec: Optional[Tensor] = None,
-                   homo_spin: Optional[Tensor] = None, kernels: bool = True) -> Dict[str, Tensor]:
+                   homo_spin: Optional[Tensor] = None, kernels: bool = True,
+                   e_core_atom: Optional[Tensor] = None) -> Dict[str, Tensor]:
     """Heats of formation and energies from the converged densities ``P`` (differentiable in the integrals):
     the electronic energy partitioned over the atoms, the core-core terms, the isolated-atom energies
     ``eisol`` (eV), the atomic heats of formation ``atom_heat`` and the corrections ``corr`` (kcal/mol); the
@@ -471,37 +528,72 @@ def energy_outputs(layout: Layout, H: Tensor, W1: Tensor, W2: Tensor, P: Tensor,
     With the highest occupied orbitals ``homo_vec`` ``(B, n)`` and their spins ``homo_spin`` (see
     :func:`~.scf.homo_orbitals`), also their energies ``homo_energy`` (eV), ``c F c`` of the Fock matrix of
     their spin: the orbital energy, differentiable through ``P`` and the integrals (the orbital is stationary).
-    ``kernels`` as in :func:`~.scf.run_scf`."""
+    ``kernels`` as in :func:`~.scf.run_scf`. ``e_core_atom`` ``(N,)``: the core-core energy (eV) of each atom
+    with its own images in a periodic cell (see :mod:`~.periodic`)."""
     dtype, device = H.dtype, H.device
     F = fock_matrices(layout, H, W1, W2, P, uhf, kernels)
-    e_el = electronic_energy(H, F, P, uhf)
     if uhf:
         e_mat = 0.5 * ((P[0] + P[1]) * H + (P * F).sum(0))
     else:
         e_mat = 0.5 * P[0] * (H + F[0])
-    # per-atom partition of the electronic energy
-    e_atom = layout.gather_atom(e_mat).sum((-1, -2))
-    if pa.shape[0] > 0:
-        e_pair = layout.gather_pair(e_mat).sum((-1, -2))
-        e_atom = e_atom.index_add(0, pa, e_pair).index_add(0, pb, e_pair)
-        e_atom = e_atom.index_add(0, pa, 0.5 * e_core_pair).index_add(0, pb, 0.5 * e_core_pair)
+    zeros = torch.zeros(n_struct, dtype=dtype, device=device)
+    e_w, e_w_struct = zeros[:0], zeros
     if bond_order is not None:
         e_w = pair_energies(bond_order, total_density(P))
-        e_atom = (e_atom.index_add(0, bond_order.atom_a, 0.5 * e_w)
-                  .index_add(0, bond_order.atom_b, 0.5 * e_w))
-        e_el = e_el + torch.zeros(n_struct, dtype=dtype, device=device).index_add(0, bond_order.struct, e_w)
+        e_w_struct = zeros.index_add(0, bond_order.struct, e_w)
+    if dtype == torch.float32:
+        # large terms of both signs cancel in these sums: summed without losing the digits of their partial sums
+        bound = _abs_max(e_mat) * e_mat[0].numel() + _abs_max(e_core_pair) * e_core_pair.shape[0]
+        mat_high, mat_low = _split(e_mat, bound)
+        core_high, core_low = _split(e_core_pair, bound)
+        el_high, el_low = mat_high.sum((-1, -2)), mat_low.sum((-1, -2))
+        e_core_high, e_core_low = zeros.index_add(0, batch[pa], core_high), zeros.index_add(0, batch[pa], core_low)
+        e_el = el_high + el_low + e_w_struct
+        e_core = e_core_high + e_core_low
+        total = (el_high + e_core_high) + (el_low + e_core_low + e_w_struct)
+        blocks = layout.gather_atom(e_mat)
+        block_high, block_low = _split(blocks, _abs_max(blocks) * blocks[0].numel())
+        e_atom = block_high.sum((-1, -2)) + block_low.sum((-1, -2))
+        parts: List[Tensor] = []
+        owners: List[Tensor] = []
+        if pa.shape[0] > 0:
+            pair = layout.gather_pair(e_mat).sum((-1, -2)) + 0.5 * e_core_pair
+            parts += [pair, pair]
+            owners += [pa, pb]
+        if bond_order is not None:
+            parts += [0.5 * e_w, 0.5 * e_w]
+            owners += [bond_order.atom_a, bond_order.atom_b]
+        if len(parts) > 0:
+            e_atom = e_atom + _segment_sum(torch.cat(parts), torch.cat(owners), e_atom.shape[0])
+    else:
+        e_el = electronic_energy(H, F, P, uhf) + e_w_struct
+        # per-atom partition of the electronic energy
+        e_atom = layout.gather_atom(e_mat).sum((-1, -2))
+        if pa.shape[0] > 0:
+            e_pair = layout.gather_pair(e_mat).sum((-1, -2))
+            e_atom = e_atom.index_add(0, pa, e_pair).index_add(0, pb, e_pair)
+            e_atom = e_atom.index_add(0, pa, 0.5 * e_core_pair).index_add(0, pb, 0.5 * e_core_pair)
+        if bond_order is not None:
+            e_atom = (e_atom.index_add(0, bond_order.atom_a, 0.5 * e_w)
+                      .index_add(0, bond_order.atom_b, 0.5 * e_w))
+        e_core = zeros
+        if pa.shape[0] > 0:
+            e_core = e_core.index_add(0, batch[pa], e_core_pair)
+        total = e_el + e_core
+    if e_core_atom is not None:
+        own = zeros.index_add(0, batch, e_core_atom)
+        e_atom = e_atom + e_core_atom
+        e_core = e_core + own
+        total = total + own
     ev_to_kcal = 23.06054783061903                                        # EV_TO_KCAL
     node_kcal = (e_atom - eisol) * ev_to_kcal + atom_heat + corr
     node_energy = node_kcal / ev_to_kcal
-    hof = torch.zeros(n_struct, dtype=dtype, device=device).index_add(0, batch, node_kcal)
-    e_core = torch.zeros(n_struct, dtype=dtype, device=device)
-    if pa.shape[0] > 0:
-        e_core = e_core.index_add(0, batch[pa], e_core_pair)
+    hof = _segment_sum(node_kcal, batch, n_struct)
     out: Dict[str, Tensor] = {
         "node_energy": node_energy,
         "energy": hof / ev_to_kcal,
         "heat_of_formation": hof,
-        "total_energy": e_el + e_core,
+        "total_energy": total,
         "electronic_energy": e_el,
         "core_core_energy": e_core,
     }

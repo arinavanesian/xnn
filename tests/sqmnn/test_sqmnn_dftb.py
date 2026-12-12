@@ -277,6 +277,20 @@ def test_gamma_limits():
         assert torch.allclose(D.gamma_short_slope(ta, tb, r.double()), ga, rtol=1e-12)
 
 
+def test_gamma_short_parts_second_derivatives():
+    """The width derivatives of gamma_short_parts differentiate again like the derivatives of gamma_short."""
+    ta = torch.tensor([1.3, 1.1, 0.45, 1.3], dtype=torch.float64, requires_grad=True)
+    tb = torch.tensor([1.3001, 1.9, 1.8, 1.3], dtype=torch.float64, requires_grad=True)
+    r = torch.tensor([1.7, 2.9, 14.0, 5.0], dtype=torch.float64, requires_grad=True)
+    assert torch.autograd.gradgradcheck(D.gamma_short_parts, (ta[:3], tb[:3], r[:3]))
+    value, in_a, in_b = D.gamma_short_parts(ta, tb, r)
+    grads = torch.autograd.grad(D.gamma_short(ta, tb, r).sum(), (ta, tb), create_graph=True)
+    for slope, ref in ((in_a, grads[0]), (in_b, grads[1])):
+        torch.testing.assert_close(slope, ref, rtol=1e-12, atol=0.0)
+        torch.testing.assert_close(torch.autograd.grad(slope.sum(), r, retain_graph=True)[0],
+                                   torch.autograd.grad(ref.sum(), r, retain_graph=True)[0], rtol=1e-10, atol=1e-14)
+
+
 def _mp_yukawa(ta, tb, r, omega, derivatives=False):
     """The Yukawa gamma from its partial fractions at 330 digits (coincident widths and ``omega`` taken a hair
     apart), with its derivatives in the widths and the distance on request."""
@@ -342,6 +356,8 @@ def test_gamma_forms_keep_round_off(dtype):
     short, slope_a = D.gamma_short(ta, tb, r), D.gamma_short_slope(ta, tb, r)
     slope_b, yukawa = D.gamma_short_slope(tb, ta, r), D.gamma_yukawa(ta, tb, r, omega)
     assert all(t.dtype == dtype for t in (short, slope_a, slope_b, yukawa))
+    for one, alone in zip(D.gamma_short_parts(ta, tb, r), (short, slope_a, slope_b)):
+        assert torch.equal(one, alone)
     s, rd = ref[..., 0], r.double()
     # the energy sees gamma = 1 / r - S: errors of S against the larger of the two
     scale = torch.maximum(s.abs(), (1.0 / rd - s).abs())

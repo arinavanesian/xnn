@@ -24,8 +24,9 @@ The model's ``energy`` is this total energy in eV; forces are its negative
 gradient. The parameters are those of the xtb program's parameter files (see
 :mod:`xnn.sqmnn.common.xtb_published`).
 
-Scope: molecules (no periodic images), spin-restricted occupations with
-separate Fermi levels for the alpha and beta electrons.
+Scope: molecules, with spin-restricted occupations and separate Fermi levels
+for the alpha and beta electrons. A structure carrying a periodic cell is
+refused rather than evaluated without its images.
 """
 from __future__ import annotations
 
@@ -44,6 +45,7 @@ from xnn.common.models.d4 import charge_scaling_terms
 
 from ..common.xtb_published import XTBParameters, parse_parameters, published_parameters, write_parameters
 from ..common.xtb_tables import GFN0_SRB, GFN0_SRB_FACTOR, GFN2_AES_RADII, GFN2_RADII, STO_NG, n_gaussians
+from .core import require_molecular
 from .gaussian import N_SPHERICAL, primitive_norm, self_overlap, shell_pair_integrals
 from .tightbinding import TightBinding, _all_pairs, _Orthogonalizer, _stacked
 
@@ -613,6 +615,11 @@ class GFN(TightBinding):
         sa = basis.shell_atom
         total = torch.zeros_like(q).index_add(0, sa, n0)
         return q[sa] * n0 / total[sa]
+
+    def forward(self, data: AtomicGraph) -> Dict[str, Tensor]:
+        """Total energies (eV) and the energy terms of a batch of molecules."""
+        require_molecular(data, "a GFN model")
+        return super().forward(data)
 
 
 class _FusedIntegrals(torch.autograd.Function):

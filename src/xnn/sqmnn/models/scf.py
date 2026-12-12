@@ -108,9 +108,21 @@ def eigh(A: Tensor) -> Tuple[Tensor, Tensor]:
     for d in A.shape[:-2]:
         count *= d
     if A.is_cuda and _host_eigh(A.shape[-1], count):
+        if not torch.jit.is_scripting():
+            return _eigh_on_host(A)
         e, v = torch.linalg.eigh(A.cpu())
         return e.to(A.device), v.to(A.device)
     return torch.linalg.eigh(A)
+
+
+def _eigh_on_host(A: Tensor) -> Tuple[Tensor, Tensor]:
+    """``torch.linalg.eigh`` of ``A`` on the host, or with the solver of its own device where LAPACK reports that
+    it did not converge, so that one rare solver failure does not stop the SCF."""
+    try:
+        e, v = torch.linalg.eigh(A.cpu())
+    except torch.linalg.LinAlgError:
+        return torch.linalg.eigh(A)
+    return e.to(A.device), v.to(A.device)
 
 
 def _per_device(limit, device: torch.device) -> int:
@@ -398,19 +410,24 @@ def _group_sizes(layout: Layout) -> List[int]:
     return sizes
 
 
-def pack_pairs(layout: Layout, W2: Tensor) -> PackedPairs:
-    """The two-center integrals of each pair group at its own size, as ``(ka, kb, maps, coulomb, exchange)``:
-    the Coulomb form ``(P_g, ka * ka, kb * kb)`` of ``(mu nu | la si)`` and the exchange form
-    ``(P_g, ka * kb, ka * kb)`` (rows ``mu la``, columns ``nu si``), with the index maps of
-    :meth:`Layout.pair_group_maps`. ``W2`` holds the integrals ``(P, k, k, k, k)`` of every pair, or (a 1-D
-    tensor) the groups' own blocks concatenated in group order."""
-    out: PackedPairs = []
-    groups, group_maps = layout.pair_groups(), layout.pair_group_maps()
+def is_split(W: Tensor, one_center: bool) -> bool:
+    """Whether integrals carry separate Coulomb and exchange copies on a leading axis of two: one-center
+    ``(2, N, k, k, k, k)``, two-center ``(2, P, k, k, k, k)`` or, grouped, ``(2, L)``. A periodic cell uses
+    the split form, since its Coulomb and exchange terms sum different images of each pair."""
+    if one_center:
+        return W.dim() == 6
+    return W.dim() == 6 or W.dim() == 2
+
+
+def _pair_group_blocks(layout: Layout, W2: Tensor) -> List[Tensor]:
+    """The integrals ``(P_g, ka, ka, kb, kb)`` of each pair group from one unsplit form of :func:`pack_pairs`."""
+    groups = layout.pair_groups()
     pieces = torch.jit.annotate(List[Tensor], [])
     if W2.dim() == 1:
         pieces = W2.split(_group_sizes(layout))
+    out: List[Tensor] = []
     for g in range(len(groups)):
-        ka, kb, rows, maps = groups[g][0], groups[g][1], groups[g][2], group_maps[g]
+        ka, kb, rows = groups[g][0], groups[g][1], groups[g][2]
         if len(pieces) > 0:
             Wg = pieces[g].view(-1, ka, ka, kb, kb)
         # one group of all pairs in order (the padded form) is a view
@@ -421,17 +438,39 @@ def pack_pairs(layout: Layout, W2: Tensor) -> PackedPairs:
             Wg = W2[:, :ka, :ka, :kb, :kb].index_select(0, rows)
         else:
             Wg = W2[rows, :ka, :ka, :kb, :kb]
-        out.append((ka, kb, maps, Wg.reshape(-1, ka * ka, kb * kb),
-                    Wg.permute(0, 1, 3, 2, 4).reshape(-1, ka * kb, ka * kb)))
+        out.append(Wg)
+    return out
+
+
+def pack_pairs(layout: Layout, W2: Tensor) -> PackedPairs:
+    """The two-center integrals of each pair group at its own size, as ``(ka, kb, maps, coulomb, exchange)``:
+    the Coulomb form ``(P_g, ka * ka, kb * kb)`` of ``(mu nu | la si)`` and the exchange form
+    ``(P_g, ka * kb, ka * kb)`` (rows ``mu la``, columns ``nu si``), with the index maps of
+    :meth:`Layout.pair_group_maps`. ``W2`` holds the integrals ``(P, k, k, k, k)`` of every pair, or (a 1-D
+    tensor) the groups' own blocks concatenated in group order; in the split form of :func:`is_split` the
+    Coulomb form comes from the first copy and the exchange form from the second."""
+    out: PackedPairs = []
+    groups, group_maps = layout.pair_groups(), layout.pair_group_maps()
+    split = is_split(W2, False)
+    coulomb = _pair_group_blocks(layout, W2[0] if split else W2)
+    exchange = _pair_group_blocks(layout, W2[1]) if split else coulomb
+    for g in range(len(groups)):
+        ka, kb, maps = groups[g][0], groups[g][1], group_maps[g]
+        out.append((ka, kb, maps, coulomb[g].reshape(-1, ka * ka, kb * kb),
+                    exchange[g].permute(0, 1, 3, 2, 4).reshape(-1, ka * kb, ka * kb)))
     return out
 
 
 def pack_one_center(W1: Tensor) -> Dict[str, Tensor]:
     """The one-center integrals ``(N, k, k, k, k)`` as the matrices ``(N, k * k, k * k)`` of the Coulomb
-    term ``(mu nu | la si)`` (rows ``mu nu``) and of the exchange term ``(mu la | nu si)``."""
-    n, k = W1.shape[0], W1.shape[1]
-    out: Dict[str, Tensor] = {"coulomb": W1.reshape(n, k * k, k * k),
-                              "exchange": W1.permute(0, 1, 3, 2, 4).reshape(n, k * k, k * k)}
+    term ``(mu nu | la si)`` (rows ``mu nu``) and of the exchange term ``(mu la | nu si)``; in the split form
+    of :func:`is_split` each from its own copy."""
+    Wc, Wx = W1, W1
+    if is_split(W1, True):
+        Wc, Wx = W1[0], W1[1]
+    n, k = Wc.shape[0], Wc.shape[1]
+    out: Dict[str, Tensor] = {"coulomb": Wc.reshape(n, k * k, k * k),
+                              "exchange": Wx.permute(0, 1, 3, 2, 4).reshape(n, k * k, k * k)}
     return out
 
 
@@ -2285,8 +2324,8 @@ def restrict(layout: Layout, idx: Tensor, H: Tensor, W1: Tensor, W2: Tensor,
              bond_order: Optional[BondOrder] = None) -> Tuple[Layout, Tensor, Tensor, Tensor, Optional[BondOrder]]:
     """The SCF inputs of the structures ``idx`` of a batch, in that order (a structure may come more than once):
     their layout (same basis size), core Hamiltonians, one- and two-center integrals (``(N, ...)`` and
-    ``(P, ...)``) and bond-order pairs. Atoms without orbitals (the ghosts of a bucket) and their pairs are left
-    out."""
+    ``(P, ...)``, after a leading axis of two in the split form of :func:`is_split`) and bond-order pairs. Atoms
+    without orbitals (the ghosts of a bucket) and their pairs are left out."""
     device = H.device
     keep = (layout.ao < layout.n_basis).any(1)
     struct = torch.where(keep, layout.atom_struct, torch.full_like(layout.atom_struct, -1))
@@ -2326,13 +2365,25 @@ def restrict(layout: Layout, idx: Tensor, H: Tensor, W1: Tensor, W2: Tensor,
         if rows.numel() > 0:
             bo = bond_order_index(sub.atom_struct, sub.ao, torch.cat(bo_a), torch.cat(bo_b), n_sub, layout.n_basis,
                                   bond_order.coef[rows], bond_order.lower[rows], bond_order.width[rows])
-    return sub, H[idx], W1[atom_idx], padded_pair_integrals(layout, W2)[pair_idx], bo
+    W2p = padded_pair_integrals(layout, W2)
+    if is_split(W1, True):
+        # the split form keeps its Coulomb and exchange copies on the leading axis
+        return sub, H[idx], W1[:, atom_idx], W2p[:, pair_idx], bo
+    return sub, H[idx], W1[atom_idx], W2p[pair_idx], bo
 
 
 def padded_pair_integrals(layout: Layout, W2: Tensor) -> Tensor:
-    """The two-center integrals ``(P, k, k, k, k)`` of every pair from either form of :func:`pack_pairs`."""
+    """The two-center integrals ``(P, k, k, k, k)`` of every pair from either form of :func:`pack_pairs`
+    (``(2, P, k, k, k, k)`` from the split forms of :func:`is_split`)."""
+    if W2.dim() == 2:
+        return torch.stack([_padded_pairs(layout, W2[0]), _padded_pairs(layout, W2[1])])
     if W2.dim() != 1:
         return W2
+    return _padded_pairs(layout, W2)
+
+
+def _padded_pairs(layout: Layout, W2: Tensor) -> Tensor:
+    """:func:`padded_pair_integrals` of the 1-D grouped form."""
     k = layout.k
     out = W2.new_zeros([int(layout.pair_a.shape[0]), k, k, k, k])
     pieces = W2.split(_group_sizes(layout))
