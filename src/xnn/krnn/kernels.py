@@ -85,14 +85,3 @@ class Matern:
         """``g(r)`` and ``t(r)`` with one exponential."""
         ex = torch.exp(-self.a * r)
         return ex * _polyval(self.q, r), ex * _polyval(self.t, r)
-
-
-def safe_norm(x: Tensor) -> Tensor:
-    """Euclidean norm over the last axis with a zero gradient at the origin.
-
-    Exact for the Matern kernels of order 5/2 and above, whose radial functions
-    have zero slope at ``r = 0``.
-    """
-    s = (x * x).sum(-1)
-    pos = s > 0
-    return torch.where(pos, torch.sqrt(torch.where(pos, s, torch.ones_like(s))), torch.zeros_like(s))

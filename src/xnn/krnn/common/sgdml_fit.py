@@ -26,7 +26,7 @@ from torch import Tensor
 
 from xnn.common.data import AtomicGraph
 
-from ..kernels import safe_norm
+from ...common.models.ops import safe_norm
 from ..models.sgdml import SGDML
 
 

@@ -55,8 +55,9 @@ by autograd (Hessians, Hessian-vector products, see
 :func:`xnn.common.models.hessian_vector_product`) are then exact, and so are
 their parameter gradients.
 
-Scope: molecules (no periodic images); closed-shell RHF, and UHF for open
-shells (``spin_multiplicity`` > 1, or an odd electron count).
+Scope: molecules and periodic cells at the Gamma point (see :mod:`~.periodic`);
+closed-shell RHF, and UHF for open shells (``spin_multiplicity`` > 1, or an odd
+electron count).
 """
 from __future__ import annotations
 
@@ -75,7 +76,7 @@ from xnn.common.models.fast import AutoPolicy
 from ..common import elements as el
 from ..common.constants import EV_TO_KCAL
 from ..common.parameters import ELEMENT_PARAMETERS, GAUSSIAN_PARAMETERS, PAIR_PARAMETERS, ParameterSet, read_parameters
-from . import compiled_cpu, heap
+from . import compiled_cpu, heap, periodic
 from . import scf as scf_module
 from .angular import L_OF, MOLECULAR, dipole_factors, pair_type
 from .bond_order import BondOrder, with_values
@@ -659,6 +660,28 @@ class NDDO(ColdStartSCF, InteratomicPotential):
         The fast path (see :meth:`set_use_fast`): on a GPU, a batch composition evaluated before replays CUDA
         graphs; on a CPU, evaluations of large molecules run compiled integrals and Fock builds. ``True`` takes
         it, ``False`` never, ``"auto"`` (default) where it is faster.
+        A periodic cell takes the reference path.
+    lattice_sum : str, optional
+        How the Coulomb terms of a periodic cell (the two-electron Coulomb
+        integrals, the core attractions and the core-core repulsion) are
+        summed over the images of its atoms. ``"cutoff"`` (default) is the
+        real-space sum of the MOPAC program: the terms of the method up to
+        17 Angstrom, point charges at a reduced distance from there to
+        ``lattice_cutoff``, where the terms of every image but the nearest
+        one of a pair end smoothly. The energy has a step where an image
+        crosses 17 Angstrom unless the integrals of the method are
+        point-charge values there (they are not for PM3 and PM6 in chains
+        and layers). ``"ewald"`` sums the point-charge part ``e^2 / R`` of
+        the terms over every translation by an Ewald sum and the rest of
+        them over the images within ``lattice_cutoff``; it needs a cell with
+        three periodic axes. In both sums the exchange term takes the
+        nearest image of a pair, the resonance term every image, and a cell
+        with three periodic axes the form of the method for such cells (see
+        :mod:`~.periodic`). A cell must be neutral.
+    lattice_cutoff : float, optional
+        Range of the image sums of a periodic cell (Angstrom, default 30).
+        With ``"cutoff"`` the point charges start at 17 Angstrom, or at two
+        thirds of a range below 25.5 Angstrom.
     """
 
     #: Name of the published parameter set of the method.
@@ -683,6 +706,12 @@ class NDDO(ColdStartSCF, InteratomicPotential):
     #: unrelated geometry (another sample of a training set) can converge to an
     #: excited SCF solution.
     warm_start_distance = 0.3
+    #: Whether :meth:`corrections` covers the structures with a periodic cell (every term of the crystal once);
+    #: a periodic cell is refused with the corrections on where it does not.
+    periodic_corrections = False
+    #: The Coulomb terms of an image pair in a cell with three periodic axes (one of
+    #: :data:`~.periodic.CELL_FORMS`) by method label; a method without an entry keeps those of a molecule.
+    cell_forms = {"PM3": "blend_beyond", "PM6": "blend_beyond", "PM6-ORG": "blend_within"}
 
     def __init__(self, parameters: Union[str, ParameterSet, None] = None,
                  trainable: Sequence[str] = (), unrestricted: bool = False,
@@ -697,7 +726,8 @@ class NDDO(ColdStartSCF, InteratomicPotential):
                  correction_constants: Optional[Dict[str, Sequence[float]]] = None,
                  bond_order_terms: Optional[Dict[str, Sequence[float]]] = None,
                  bond_order_cutoff: Sequence[float] = (1.40, 1.65),
-                 resonance_overlap: Optional[Dict[str, Union[float, Sequence[float]]]] = None):
+                 resonance_overlap: Optional[Dict[str, Union[float, Sequence[float]]]] = None,
+                 lattice_sum: str = "cutoff", lattice_cutoff: float = periodic.LATTICE_CUTOFF):
         super().__init__()
         pset = (parameters if isinstance(parameters, ParameterSet)
                 else read_parameters(parameters or self.default_parameters))
@@ -745,6 +775,12 @@ class NDDO(ColdStartSCF, InteratomicPotential):
             raise ValueError("scf_rotations must be 'auto', 'fock_diis' or 'quasi_newton'")
         self.scf_rotations = scf_rotations
         self.scf_stability = bool(scf_stability)
+        if lattice_sum not in ("cutoff", "ewald"):
+            raise ValueError("lattice_sum must be 'cutoff' or 'ewald'")
+        self.lattice_sum = lattice_sum
+        if not float(lattice_cutoff) > 0.0:
+            raise ValueError("lattice_cutoff must be positive")
+        self.lattice_cutoff = float(lattice_cutoff)
         self.set_use_fast(use_fast)
         # the SCF and response graphs of the buckets (two entries each)
         self._scf_graphs = SCFGraphCache(capacity=2 * BUCKET_CAPACITY)
@@ -918,11 +954,11 @@ class NDDO(ColdStartSCF, InteratomicPotential):
         return groups
 
     def _bond_order_pairs(self, z: Tensor, pa: Tensor, pb: Tensor, layout: Layout, n_struct: int, pos: Tensor,
-                          padded: Optional[_Padded], key: tuple):
+                          padded: Optional[_Padded], key: tuple, lattice: Optional[periodic.Lattice] = None):
         """The bond-order term of a batch at the detached positions (for the SCF; ``None`` without the term) and
         the function giving it at other positions. Its pairs are those with an entry, or on a bucket's graphs
         every pair of the bucket (the shapes are fixed; the others get zero energy); their index is kept per
-        batch composition ``key``."""
+        batch composition ``key``. In a periodic cell (``lattice``) each pair is taken at its nearest image."""
         if not self.bond_order_terms:
             return None, lambda positions: None
         key = key + (str(pos.device),)
@@ -945,7 +981,12 @@ class NDDO(ColdStartSCF, InteratomicPotential):
         pa, pb, za, zb, skeleton = entry
 
         def values(positions: Tensor):
-            r = (take0(positions, pb) - take0(positions, pa)).norm(dim=-1)
+            if lattice is None:
+                r = (take0(positions, pb) - take0(positions, pa)).norm(dim=-1)
+            else:
+                # the cells follow the positions: held fixed where those are (the response build)
+                cells = lattice if positions.requires_grad else lattice._replace(cell=lattice.cell.detach())
+                r = periodic.nearest_separations(positions, cells, pa, pb, layout.atom_struct).norm(dim=-1)
             coef, lower, width = self.bond_order_values(za, zb, r)
             if padded is not None:
                 coef = coef * padded.pair_real
@@ -1217,11 +1258,14 @@ class NDDO(ColdStartSCF, InteratomicPotential):
                          tensors=scf_module.unpack_index(index, spec), index=index, spec=spec)
         return plan, padded, ("bucket", n_struct, n_atoms, n_pairs_b, n_basis, k, tuple(uz))
 
-    def _pair_tables(self, q: dict, layout: Layout, k: int, like: Tensor) -> Dict[str, Dict[str, Tensor]]:
-        """The tables of :func:`~.twocenter.pair_kernel` for the pair groups of a batch (cached)."""
+    def _pair_tables(self, q: dict, layout: Layout, k: int, like: Tensor,
+                     own: Sequence[int] = ()) -> Dict[str, Dict[str, Tensor]]:
+        """The tables of :func:`~.twocenter.pair_kernel` for the pair groups of a batch (cached); ``own``: orbital
+        counts whose atoms pair with their own images in a periodic cell."""
         general = k == 9
         keys = {(ka, kb, general and max(ka, kb) == 9) for ka, kb, _, _, _ in layout.pair_groups()}
         keys.add((k, k, general))
+        keys.update((n, n, general and n == 9) for n in own)
         return {table_key(ka, kb, g): pair_tables(q, ka, kb, g, like.device, like.dtype) for ka, kb, g in keys}
 
     def _build_graph(self, holder, kind: str, fn, q: dict, inputs) -> Optional[GraphedFunction]:
@@ -1287,7 +1331,7 @@ class NDDO(ColdStartSCF, InteratomicPotential):
         ``scf_rotations``, ``scf_stability``, ``use_fast``,
         ``position_response``, ``yne_switch``, ``hbond_switch``, ``hbond_torsion``, ``correction_constants``,
         ``bond_order_terms``,
-        ``bond_order_cutoff``, ``resonance_overlap``.
+        ``bond_order_cutoff``, ``resonance_overlap``, ``lattice_sum``, ``lattice_cutoff``.
         """
 
         from xnn.common.config.options import model_options
@@ -1297,7 +1341,7 @@ class NDDO(ColdStartSCF, InteratomicPotential):
                 "tol_density", "tol_energy", "corrections", "reuse_density", "density_cache", "scf_starts",
                 "restart_gap", "search_starts", "scf_rotations", "scf_stability", "use_fast", "position_response",
                 "yne_switch", "hbond_switch", "hbond_torsion", "correction_constants", "bond_order_terms",
-                "bond_order_cutoff", "resonance_overlap")
+                "bond_order_cutoff", "resonance_overlap", "lattice_sum", "lattice_cutoff")
         options = {k: extra[k] for k in keys if k in extra}
         # read with their defaults, so that a saved model records how its SCF starts and how far it converges
         options["tol_density"] = extra.get("tol_density", "auto")
@@ -1363,10 +1407,16 @@ class NDDO(ColdStartSCF, InteratomicPotential):
         # the atomic numbers and structure indices on the host, in one read
         composition = _composition(z, batch)
         largest = max(Counter(composition[1]).values(), default=0)
-        self._fast = self._fast_now(device, largest)
+        # a batch with periodic cells sums the images of its pairs on the reference path (see periodic)
+        lattice = periodic.lattice_of(data, dtype, self.lattice_cutoff, self.lattice_sum == "ewald",
+                                      self.cell_forms.get(self.method, "molecular"))
+        self._fast = lattice is None and self._fast_now(device, largest)
         missing = sorted(set(composition[0]) - set(self.supported))
         if missing:
             raise ValueError(f"{type(self).__name__} has no parameters for Z = {missing}")
+        if lattice is not None and self.use_corrections and not self.periodic_corrections:
+            raise NotImplementedError(f"the corrections of {type(self).__name__} do not cover periodic cells: "
+                                      "build the model with corrections=False")
 
         uz = sorted(set(composition[0]))
         # on the fast path of a GPU the batch is padded to a bucket, whose graphs replay for any of its batches
@@ -1386,7 +1436,7 @@ class NDDO(ColdStartSCF, InteratomicPotential):
             pos_w, z_w, batch_w, ptens = pos, z, batch, []
         ea, n_orb, k, pa, pb, layout, has, valid = (plan.ea, plan.n_orb, plan.k, plan.pa, plan.pb, plan.layout,
                                                      plan.has, plan.valid)
-        compiled_cpu.activate(self._compiled_now(holder, device, largest))
+        compiled_cpu.activate(lattice is None and self._compiled_now(holder, device, largest))
         tore = take0(q["tore"], ea)
         if padded is not None:
             tore = tore * padded.real
@@ -1399,6 +1449,7 @@ class NDDO(ColdStartSCF, InteratomicPotential):
                  else None)
         kap_in = [kappa] if kappa is not None else []
         n_kap = len(kap_in)
+        kappa_own = self.resonance_factors(z_w, z_w) if kappa is not None and lattice is not None else None
 
         def build(positions: Tensor, q: dict, index=None, kap=None):
             # the plan's tensors, or those of the given buffer (the input of a bucket's graphs); the integrals,
@@ -1426,6 +1477,18 @@ class NDDO(ColdStartSCF, InteratomicPotential):
             tore_ = take0(q["tore"], ea_)
             return outs + (self.core_core(take0(z_, pa_), take0(z_, pb_), ints["r"], ints["gab"], take0(tore_, pa_),
                                           take0(tore_, pb_), self.core_parameters(given)),)
+
+        def cell_integrals(positions: Tensor, core: bool = True, fixed: bool = False):
+            # the same of a batch with periodic cells, the terms of every pair summed over its images (``fixed``:
+            # at the cells held fixed, as the positions of the response build are)
+            qt = {key: v for key, v in q.items() if isinstance(v, Tensor)}
+            cells = lattice._replace(cell=lattice.cell.detach()) if fixed else lattice
+            given = self.core_parameters()
+            return periodic.assemble(
+                qt, self._pair_tables(q, layout, k, positions, sorted(set(n_orb.tolist()))), constants(device, dtype),
+                layout, positions, cells, ea, z_w, n_orb, k, has, valid, self.feather, self.balance_integrals, occ_d,
+                shells, kappa, kappa_own,
+                (lambda za, zb, r, gab, ta, tb: self.core_core(za, zb, r, gab, ta, tb, given)) if core else None)
 
         q_values = [v for _, v in _tensor_leaves(q)]
         paths = [path for path, _ in _tensor_leaves(q)]
@@ -1466,12 +1529,17 @@ class NDDO(ColdStartSCF, InteratomicPotential):
         exact = self.position_response and torch.is_grad_enabled()
         if pos.is_cuda and self._graph_cache() is not None:
             holder.uses += 1
-        if exact:
+        if exact or lattice is not None:
             graph = None
         else:
             graph = (self._build_graph(holder, "train", train_fn, q, [pos_w, *q_in, *core_in, *kap_in, *ptens])
                      if trained else self._build_graph(holder, "eval", eval_fn, q, [pos_w, *kap_in, *ptens]))
-        if graph is not None and trained:
+        # the core-core energy of every atom with its own images (periodic cells)
+        e_core_own = None
+        if lattice is not None:
+            made = cell_integrals(pos_w)
+            W2, H, W1, e_core_pair, e_core_own = made.W2, made.H, made.W1, made.core_pair, made.core_atom
+        elif graph is not None and trained:
             W2, r_pair, gab, H, W1, e_core_pair = replay(graph, [pos_w, *q_in, *core_in, *kap_in, *ptens])
         elif graph is not None:
             W2, r_pair, gab, H, W1, e_core_pair = replay(graph, [pos_w, *kap_in, *ptens])
@@ -1484,6 +1552,8 @@ class NDDO(ColdStartSCF, InteratomicPotential):
         # electrons and spin
         charge = (data.total_charge.to(dtype) if data.total_charge is not None
                   else torch.zeros(n_struct, dtype=dtype, device=device))
+        if lattice is not None and bool((charge.abs() > 1e-8)[lattice.pbc.any(-1)].any()):
+            raise ValueError("a periodic cell must be neutral: its image sums have no neutralizing background")
         n_e, n_alpha, n_beta, uhf = electron_counts(tore, batch_w, n_struct, charge, data.spin_multiplicity,
                                                     self.unrestricted)
         # initial guess: reference occupations spread over each shell
@@ -1492,10 +1562,13 @@ class NDDO(ColdStartSCF, InteratomicPotential):
                                   device, dtype)
         guess = initial_guess(occ_ref, ea, shells, has, batch_w, n_struct, n_e, layout, pa.shape[0], k)
         bo_scf, bo_at = self._bond_order_pairs(z_w, pa, pb, layout, n_struct, pos_w, padded,
-                                               composition + (n_struct, holder.key if padded is not None else None))
+                                               composition + (n_struct, holder.key if padded is not None else None),
+                                               lattice)
 
         spins = torch.stack([n_alpha, n_beta]).tolist()
         key = composition + (tuple(spins[0]), tuple(spins[1]), uhf, holder.key if padded is not None else None)
+        if lattice is not None:
+            key = key + ("cells",)                                 # apart from the molecules of this composition
         # the SCF and response graphs of a bucket replay for every batch of it
         graph_key = holder.key if padded is not None else key
         kept = self._warm.get(key) if self.reuse_density else None
@@ -1542,6 +1615,9 @@ class NDDO(ColdStartSCF, InteratomicPotential):
                         if trained else None)
             if response is not None:
                 W_t, _, _, H_t, W1_t = replay(response, [pos_fixed, *q_in, *kap_in, *ptens])
+            elif lattice is not None:
+                made = cell_integrals(pos_fixed, core=False, fixed=True)
+                W_t, H_t, W1_t = made.W2, made.H, made.W1
             else:
                 W_t, _, _, H_t, W1_t = integrals(pos_fixed, q, core=False, kap=kappa)
             P = SCFDensity.apply(H_t, W1_t, W_t, result, layout, uhf, 1e-10, self._graph_cache(), graph_key,
@@ -1580,7 +1656,7 @@ class NDDO(ColdStartSCF, InteratomicPotential):
             else:
                 lay, n_orb_, pa_, pb_, batch_ = layout, n_orb, pa, pb, batch_w
             res = energy_outputs(lay, H_, W1_, W2_, P_, uhf, e_core_, pa_, pb_, batch_, n_struct, eisol_, heat_,
-                                 corr_, bo_, homo_v, homo_s, self._kernels())
+                                 corr_, bo_, homo_v, homo_s, self._kernels(), e_core_own)
             charges, dipole = charges_and_dipole(lay, P_, uhf, tore_, k, dfac, sp_mask, pd_mask, d_sp, d_pd, n_orb_,
                                                  mass_, batch_, n_struct, charge_, pos_)
             return tuple(res[key] for key in _ENERGY_KEYS) + (charges, dipole, res["homo_energy"])

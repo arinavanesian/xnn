@@ -32,8 +32,9 @@ from xnn.common.data.elements import atomic_number
 from xnn.common.models.base import InteratomicPotential
 from xnn.common.models.registry import register_model
 
+from ...common.models.ops import safe_norm
 from ..featurizers.inverse_distance import InverseDistances
-from ..kernels import Matern, safe_norm
+from ..kernels import Matern
 
 
 class Float64OnlyWarning(UserWarning):

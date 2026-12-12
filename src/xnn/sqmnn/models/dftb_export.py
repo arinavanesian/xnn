@@ -33,7 +33,7 @@ from .dftb import (
     cell_volume,
     gamma_onsite,
     gamma_short,
-    gamma_short_slope,
+    gamma_short_parts,
     gamma_yukawa,
     gamma_yukawa_onsite,
     short_range_cutoff,
@@ -430,7 +430,11 @@ class DFTBExport(TightBindingExport):
         d = torch.where(same[:, None], torch.ones_like(x[ai]), x[aj] - x[ai])     # shells of one atom: no distance
         r = torch.linalg.norm(d, dim=-1)
         inside = r < self.gamma_cut[za, la, zb, lb]
-        short = gamma_short(3.2 * ua, 3.2 * ub, r)
+        if self.third == 2:
+            short, ga, gb = gamma_short_parts(3.2 * ua, 3.2 * ub, r)
+        else:
+            short = gamma_short(3.2 * ua, 3.2 * ub, r)
+            ga, gb = short, short
         short = torch.where(inside, short, torch.zeros_like(short))
         h = torch.ones_like(r)
         damp = self.hydrogen[za] | self.hydrogen[zb]
@@ -443,10 +447,8 @@ class DFTBExport(TightBindingExport):
         gons = 0.5 * self.derivs[z[site_atom]] if self.third > 0 else torch.zeros_like(onsite)
         if self.third == 2:
             # derivatives of S in the Hubbard parameters (tau = 3.2 U)
-            sa = torch.where(inside, 3.2 * gamma_short_slope(3.2 * ua, 3.2 * ub, r),
-                             torch.zeros_like(r))
-            sb = torch.where(inside, 3.2 * gamma_short_slope(3.2 * ub, 3.2 * ua, r),
-                             torch.zeros_like(r))
+            sa = torch.where(inside, 3.2 * ga, torch.zeros_like(r))
+            sb = torch.where(inside, 3.2 * gb, torch.zeros_like(r))
             both = 1.0 + (3.2 * (ua - ub).abs() < self.equal_widths).to(r.dtype)
             dh = torch.zeros_like(r)
             if self.has_damping:
@@ -619,7 +621,11 @@ class DFTBExport(TightBindingExport):
         s, t, own, rr = s[within], t[within], own[within], rr[within]
         za, zb, la, lb = za[within], zb[within], la[within], lb[within]
         ua, ub = self.hubbard[za, la], self.hubbard[zb, lb]
-        short = gamma_short(3.2 * ua, 3.2 * ub, rr)
+        if self.third == 2:
+            short, ga, gb = gamma_short_parts(3.2 * ua, 3.2 * ub, rr)
+        else:
+            short = gamma_short(3.2 * ua, 3.2 * ub, rr)
+            ga, gb = short, short
         h = torch.ones_like(rr)
         damp = self.hydrogen[za] | self.hydrogen[zb]
         if self.has_damping:
@@ -635,8 +641,7 @@ class DFTBExport(TightBindingExport):
         gons = 0.5 * self.derivs[z[site_atom]] if self.third > 0 else torch.zeros_like(onsite)
         gab, gba = torch.zeros_like(gamma), torch.zeros_like(gamma)
         if self.third == 2:
-            sa = 3.2 * gamma_short_slope(3.2 * ua, 3.2 * ub, rr)
-            sb = 3.2 * gamma_short_slope(3.2 * ub, 3.2 * ua, rr)
+            sa, sb = 3.2 * ga, 3.2 * gb
             both = 1.0 + (3.2 * (ua - ub).abs() < self.equal_widths).to(rr.dtype)
             dh = torch.zeros_like(rr)
             if self.has_damping:

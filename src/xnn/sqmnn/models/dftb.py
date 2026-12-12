@@ -230,14 +230,24 @@ def gamma_short(ta: Tensor, tb: Tensor, r: Tensor) -> Tensor:
     :func:`_gamma_short_ordered`, which has no pole at equal widths and keeps the round-off of the
     arguments' dtype for equal, close and distant widths alike.
     """
-    return _gamma_short_ordered(torch.minimum(ta, tb), torch.maximum(ta, tb), r)[0]
+    return _gamma_short_ordered(torch.minimum(ta, tb), torch.maximum(ta, tb), r, False)[0]
+
+
+def gamma_short_parts(ta: Tensor, tb: Tensor, r: Tensor) -> Tuple[Tensor, Tensor, Tensor]:
+    """:func:`gamma_short` and its derivatives in ``ta`` and in ``tb``, from one evaluation. At equal widths
+    each derivative is the mean of the two one-sided ones (equal up to round-off), as automatic
+    differentiation of :func:`gamma_short` gives it."""
+    value, low, high = _gamma_short_ordered(torch.minimum(ta, tb), torch.maximum(ta, tb), r, True)
+    tie = 0.5 * (low + high)
+    in_ta = torch.where(ta < tb, low, torch.where(ta > tb, high, tie))
+    in_tb = torch.where(ta < tb, high, torch.where(ta > tb, low, tie))
+    return value, in_ta, in_tb
 
 
 def gamma_short_slope(ta: Tensor, tb: Tensor, r: Tensor) -> Tensor:
     """The derivative of :func:`gamma_short` in its first width ``ta``; the one in ``tb`` is the same function
     with the widths exchanged (``S`` is symmetric in them)."""
-    _, low, high = _gamma_short_ordered(torch.minimum(ta, tb), torch.maximum(ta, tb), r)
-    return torch.where(ta <= tb, low, high)
+    return gamma_short_parts(ta, tb, r)[1]
 
 
 def _exponential_tails(y: Tensor) -> Tuple[Tensor, Tensor, Tensor, Tensor]:
@@ -249,15 +259,7 @@ def _exponential_tails(y: Tensor) -> Tuple[Tensor, Tensor, Tensor, Tensor]:
     z = torch.where(small, -y, torch.zeros_like(y))
     # p = z^k / k!: e3 = -z exp(y) sum p / (2 (k + 3)), e4 = -z exp(y) sum p / (6 (k + 4)),
     # e3' = exp(y) sum p / ((k + 2) (k + 3)), e4' = exp(y) sum p / (2 (k + 3) (k + 4))
-    p = torch.ones_like(z)
-    s3, s4 = p / 3.0, p / 4.0
-    t3, t4 = p / 6.0, p / 12.0
-    for k in range(1, 48):
-        p = p * z / k
-        s3 = s3 + p / (k + 3)
-        s4 = s4 + p / (k + 4)
-        t3 = t3 + p / ((k + 2) * (k + 3))
-        t4 = t4 + p / ((k + 3) * (k + 4))
+    s3, s4, t3, t4 = _tail_sums(z)
     ez = torch.exp(-z)
     e3_s, e4_s = -0.5 * z * ez * s3, -z * ez * s4 / 6.0
     d3_s, d4_s = ez * t3, 0.5 * ez * t4
@@ -272,9 +274,32 @@ def _exponential_tails(y: Tensor) -> Tuple[Tensor, Tensor, Tensor, Tensor]:
             torch.where(small, d4_s, d4_l))
 
 
-def _gamma_short_ordered(a: Tensor, b: Tensor, r: Tensor) -> Tuple[Tensor, Tensor, Tensor]:
-    """:func:`gamma_short` for widths ``a <= b`` and its derivatives in ``a`` and in ``b``, without the poles of
-    the form of unequal widths (the same function, exact for equal widths too):
+def _tail_sums(z: Tensor) -> Tuple[Tensor, Tensor, Tensor, Tensor]:
+    """The sums over ``k < 48`` of ``p = z^k / k!`` weighted by ``1 / (k + 3)``, ``1 / (k + 4)``,
+    ``1 / ((k + 2) (k + 3))`` and ``1 / ((k + 3) (k + 4))``, for ``0 <= z <= 8``, as one product of the powers with
+    a table of the weights. The powers are those of ``u = z / 8``, built from ``u^0 ... u^7`` and
+    ``u^0, u^8, ..., u^40`` (no overflow in float32; plain products, so every derivative is exact at ``z = 0``)."""
+    k = torch.arange(48, dtype=z.dtype, device=z.device)
+    scale = torch.cumprod(torch.where(k == 0, torch.ones_like(k), 8.0 / torch.clamp(k, min=1.0)), 0)
+    weights = torch.stack([scale / (k + 3.0), scale / (k + 4.0), scale / ((k + 2.0) * (k + 3.0)),
+                           scale / ((k + 3.0) * (k + 4.0))], 1)
+    u = (0.125 * z).reshape(-1, 1)
+    one = torch.ones_like(u)
+    u2 = u * u
+    u3, u4 = u2 * u, u2 * u2
+    u8 = u4 * u4
+    u16 = u8 * u8
+    u32 = u16 * u16
+    low = torch.cat([one, u, u2, u3, u4, u4 * u, u4 * u2, u4 * u3], 1)
+    high = torch.cat([one, u8, u16, u16 * u8, u32, u32 * u8], 1)
+    sums = (high[:, :, None] * low[:, None, :]).reshape(-1, 48) @ weights
+    return (sums[:, 0].reshape(z.shape), sums[:, 1].reshape(z.shape), sums[:, 2].reshape(z.shape),
+            sums[:, 3].reshape(z.shape))
+
+
+def _gamma_short_ordered(a: Tensor, b: Tensor, r: Tensor, slopes: bool) -> Tuple[Tensor, Tensor, Tensor]:
+    """:func:`gamma_short` for widths ``a <= b`` and, with ``slopes``, its derivatives in ``a`` and in ``b`` (else
+    empty), without the poles of the form of unequal widths (the same function, exact for equal widths too):
 
         S = exp(-a r) [1 / r + c0 + c1 r + c2 r^2 + r^2 (e3(y) beta1 + e4(y) beta2)],    y = (a - b) r,
 
@@ -298,6 +323,8 @@ def _gamma_short_ordered(a: Tensor, b: Tensor, r: Tensor) -> Tuple[Tensor, Tenso
     r2 = r * r
     decay = torch.exp(-a * r)
     value = decay * (1.0 / r + c0 + c1 * r + c2 * r2 + r2 * (e3 * beta1 + e4 * beta2))
+    if not slopes:
+        return value, value[:0], value[:0]
     # the derivatives of the bracket in the leading width (y grows with it) and in the other one
     c0_a = (2.0 * a4 + 8.0 * a3 * b + 12.0 * a2 * b2 + 4.0 * ab * b2 + b2 * b2) / (2.0 * s4)
     c1_a = a3 * (2.0 * a2 + 7.0 * ab + 8.0 * b2) / (2.0 * s4)
@@ -1359,35 +1386,32 @@ class DFTB(TightBinding):
         site_struct = batch.index_select(0, site_atom)
         si, sj = _all_pairs(site_struct)
         hydrogen = torch.tensor([self._element(za).mass < HYDROGEN_MASS for za in zl], device=device)
-        with torch.enable_grad():
-            # Gamma differentiates gamma in the Hubbard parameters: aliases of them (leaves when not trained)
-            ua, ub = u.index_select(0, si), u.index_select(0, sj)
-            if not ua.requires_grad:
-                ua, ub = ua.detach().requires_grad_(True), ub.detach().requires_grad_(True)
-            short, h, r, same, damp = self._gamma_parts(ua, ub, site_atom[si], site_atom[sj], pos, hydrogen)
-            f = self._h5_factor(site_atom[si], site_atom[sj], r, zl)
-            gam = torch.where(same, gamma_onsite(3.2 * ua, 3.2 * ub), (1.0 / r - short * h) * f)
-            out = {"si": si, "sj": sj, "gamma": gam, "onsite": u, "site_atom": site_atom, "n_struct": n_struct,
-                   "shell_site": shell_site, "n_sites": n_sites, "site_struct": site_struct}
-            if self.third_order is not None:
-                derivs = torch.tensor([self.hubbard_derivatives.get(zl[a], 0.0) for a in site_atom.tolist()],
-                                      dtype=dtype, device=device)
-                out["Gamma_onsite"] = 0.5 * derivs
-                if self.third_order == "full":
-                    if bool(same.any()):
-                        raise NotImplementedError("the full third order needs one charge per atom")
-                    sa, sb = torch.autograd.grad(short.sum(), (ua, ub), create_graph=outer)
-                    # equal Hubbard parameters: the derivative of the short-range part S(U, U) in the common U
-                    # (twice the partial one), as the method defines Gamma for that case
-                    close = 3.2 * (ua.detach() - ub.detach()).abs() < EQUAL_WIDTHS
-                    both = 1.0 + close.to(dtype)
-                    dh = self._damping_slope(ua, ub, r, damp) * h                    # dh / dU_a = dh / dU_b
-                    # the H5 factor scales gamma in the second-order energy only, not Gamma
-                    out["Gamma_ab"] = -(both * sa * h + short * dh) * derivs.index_select(0, si)
-                    out["Gamma_ba"] = -(both * sb * h + short * dh) * derivs.index_select(0, sj)
-            lattice = self.__dict__.get("_lattice")
-            if lattice is not None and bool(lattice[1].any()):
-                self._periodic_gamma(out, pos, batch, u, site_atom, hydrogen, zl, lattice, outer)
+        ua, ub = u.index_select(0, si), u.index_select(0, sj)
+        full = self.third_order == "full"
+        short, sa, sb, h, r, same, damp = self._gamma_parts(ua, ub, site_atom[si], site_atom[sj], pos, hydrogen,
+                                                            full)
+        f = self._h5_factor(site_atom[si], site_atom[sj], r, zl)
+        gam = torch.where(same, gamma_onsite(3.2 * ua, 3.2 * ub), (1.0 / r - short * h) * f)
+        out = {"si": si, "sj": sj, "gamma": gam, "onsite": u, "site_atom": site_atom, "n_struct": n_struct,
+               "shell_site": shell_site, "n_sites": n_sites, "site_struct": site_struct}
+        if self.third_order is not None:
+            derivs = torch.tensor([self.hubbard_derivatives.get(zl[a], 0.0) for a in site_atom.tolist()],
+                                  dtype=dtype, device=device)
+            out["Gamma_onsite"] = 0.5 * derivs
+            if full:
+                if bool(same.any()):
+                    raise NotImplementedError("the full third order needs one charge per atom")
+                # equal Hubbard parameters: the derivative of the short-range part S(U, U) in the common U
+                # (twice the partial one), as the method defines Gamma for that case
+                close = 3.2 * (ua.detach() - ub.detach()).abs() < EQUAL_WIDTHS
+                both = 1.0 + close.to(dtype)
+                dh = self._damping_slope(ua, ub, r, damp) * h                    # dh / dU_a = dh / dU_b
+                # the H5 factor scales gamma in the second-order energy only, not Gamma
+                out["Gamma_ab"] = -(both * sa * h + short * dh) * derivs.index_select(0, si)
+                out["Gamma_ba"] = -(both * sb * h + short * dh) * derivs.index_select(0, sj)
+        lattice = self.__dict__.get("_lattice")
+        if lattice is not None and bool(lattice[1].any()):
+            self._periodic_gamma(out, pos, batch, u, site_atom, hydrogen, zl, lattice)
         out.update(spin)
         if self.density_mixing:
             out.update(self._exchange_context(basis, pos, batch, n_struct, u if not self.shell_resolved else None))
@@ -1399,22 +1423,31 @@ class DFTB(TightBinding):
             out = {k: (v.detach() if isinstance(v, Tensor) else v) for k, v in out.items()}
         return out
 
-    def _gamma_parts(self, ua: Tensor, ub: Tensor, ai: Tensor, aj: Tensor, pos: Tensor, hydrogen: Tensor):
-        """The short-range part ``S`` and the damping factor ``h`` of gamma between sites with Hubbard
-        parameters ``ua``, ``ub`` on atoms ``ai``, ``aj`` (``gamma = 1 / R - S h``; ``h = 1`` unless one atom
-        is hydrogen and the damping is on), the distances (1 where zero), the zero-distance mask and the
-        mask of damped pairs. ``S`` is zero from the pair's cutoff on."""
+    def _gamma_parts(self, ua: Tensor, ub: Tensor, ai: Tensor, aj: Tensor, pos: Tensor, hydrogen: Tensor,
+                     slopes: bool = False):
+        """The short-range part ``S`` of gamma between sites with Hubbard parameters ``ua``, ``ub`` on atoms
+        ``ai``, ``aj``, with ``slopes`` its derivatives in ``ua`` and in ``ub`` (else empty), the damping factor
+        ``h`` (``gamma = 1 / R - S h``; ``h = 1`` unless one atom is hydrogen and the damping is on), the distances
+        (1 where zero), the zero-distance mask and the mask of damped pairs. ``S`` is zero from the pair's cutoff
+        on."""
         r = (pos.index_select(0, aj) - pos.index_select(0, ai)).norm(dim=-1)
         same = r == 0.0
         rs = torch.where(same, torch.ones_like(r), r)
-        short = gamma_short(3.2 * ua, 3.2 * ub, rs)
-        short = torch.where(rs < self._short_cutoff(ua, ub), short, torch.zeros_like(short))
+        inside = rs < self._short_cutoff(ua, ub)
+        zero = torch.zeros_like(rs)
+        if slopes:
+            short, sa, sb = gamma_short_parts(3.2 * ua, 3.2 * ub, rs)
+            sa, sb = torch.where(inside, 3.2 * sa, zero), torch.where(inside, 3.2 * sb, zero)
+        else:
+            short = gamma_short(3.2 * ua, 3.2 * ub, rs)
+            sa = sb = zero[:0]
+        short = torch.where(inside, short, zero)
         h = torch.ones_like(rs)
         damp = torch.zeros_like(same)
         if self.damping_exponent is not None:
             damp = hydrogen.index_select(0, ai) | hydrogen.index_select(0, aj)
             h = torch.where(damp, torch.exp(-(0.5 * (ua + ub)) ** self.damping_exponent * rs * rs), h)
-        return short, h, rs, same, damp
+        return short, sa, sb, h, rs, same, damp
 
     def _short_cutoff(self, ua: Tensor, ub: Tensor) -> Tensor:
         """The cutoff (bohr) of the short-range gamma between sites with Hubbard parameters ``ua``, ``ub``."""
@@ -1432,7 +1465,7 @@ class DFTB(TightBinding):
         return table[inverse[:n], inverse[n:]]
 
     def _periodic_gamma(self, out: dict, pos: Tensor, batch: Tensor, u: Tensor, site_atom: Tensor, hydrogen: Tensor,
-                        zl: List[int], lattice, outer: bool) -> None:
+                        zl: List[int], lattice) -> None:
         """Gamma (and Gamma of the third order) of the periodic structures at the Gamma point, in place of the
         molecular values: the Ewald sum of ``1 / R`` between the atoms of the sites plus the short-range rest summed
         over images (``(1/R - S h) f - 1/R``); the images of an atom add to the block of its own sites."""
@@ -1462,9 +1495,11 @@ class DFTB(TightBinding):
         within = r < self._short_cutoff(u.index_select(0, i), u.index_select(0, j))
         i, j, ai, aj, itself, r = i[within], j[within], ai[within], aj[within], itself[within], r[within]
         ua, ub = u.index_select(0, i), u.index_select(0, j)
-        if not ua.requires_grad:
-            ua, ub = ua.detach().requires_grad_(True), ub.detach().requires_grad_(True)
-        short = gamma_short(3.2 * ua, 3.2 * ub, r)
+        if self.third_order == "full":
+            short, sa, sb = gamma_short_parts(3.2 * ua, 3.2 * ub, r)
+            sa, sb = 3.2 * sa, 3.2 * sb
+        else:
+            short = gamma_short(3.2 * ua, 3.2 * ub, r)
         h = torch.ones_like(r)
         damp = torch.zeros_like(itself)
         if self.damping_exponent is not None:
@@ -1489,7 +1524,6 @@ class DFTB(TightBinding):
         if self.third_order == "full":
             derivs = torch.tensor([self.hubbard_derivatives.get(zl[a], 0.0) for a in site_atom.tolist()],
                                   dtype=dtype, device=device)
-            sa, sb = torch.autograd.grad(short.sum(), (ua, ub), create_graph=outer)
             both = 1.0 + (3.2 * (ua.detach() - ub.detach()).abs() < EQUAL_WIDTHS).to(dtype)
             dh = self._damping_slope(ua, ub, r, damp) * h
             ga = -(both * sa * h + short * dh) * derivs.index_select(0, i)

@@ -42,7 +42,7 @@ from ..common.constants import EV_TO_KCAL
 from ..common.xtb_tables import STO_NG
 from . import omx_cpp, omx_host
 from .angular import dipole_factors
-from .core import charges_and_dipole, electron_counts, energy_outputs, initial_guess, make_plan
+from .core import charges_and_dipole, electron_counts, energy_outputs, initial_guess, make_plan, require_molecular
 from .derived import isolated_atom_coefficients
 from .gaussian import primitive_norm, self_overlap
 from .gaussian_coulomb import _attraction, _repulsion, coulomb_constants, one_center_products
@@ -739,6 +739,7 @@ class OMx(ColdStartSCF, InteratomicPotential):
         missing = sorted(set(uz) - set(self.supported))
         if missing:
             raise ValueError(f"{type(self).__name__} has no parameters for Z = {missing}")
+        require_molecular(data, "an OMx model")
         q, kept = self._element_set(uz)
         if "d_sp" not in kept:
             alpha, cs, cp, _, _ = _basis(q)

@@ -20,8 +20,16 @@ Common core-core form: ``E_AB = Z_A Z_B gamma_AB s(R) + G(R)`` with
 
 Each threshold (``ax <= 25`` Gaussian cut-offs, ``x < 3``) and the numerical
 constants follow the reference program MOPAC.
+
+On a periodic cell every correction term of the crystal counts once, with bonds
+and partners read through the lattice (:func:`~.corrections.periodic_corrections`).
+The D3 term of PM6-ORG takes each pair of different atoms of a cell once, at
+its nearest image, and no atom with its own images, or with
+``lattice_sum="ewald"`` every image within the range of its own cutoffs.
 """
 from __future__ import annotations
+
+from typing import Optional, Tuple
 
 import torch
 from torch import Tensor
@@ -29,8 +37,8 @@ from torch import Tensor
 from xnn.common.data import AtomicGraph
 from xnn.common.models import register_model
 
-from .core import pm3_core_core, pm6_core_core
-from .corrections import batch_corrections, correction_tables
+from .core import periodic_structures, pm3_core_core, pm6_core_core
+from .corrections import batch_corrections, correction_tables, lattice_pairs, nearest_pairs, periodic_corrections
 from .nddo import NDDO
 
 
@@ -42,29 +50,104 @@ class _PM6Family(NDDO):
     #: Gaussian steric terms of the H, C, N, O and S pairs in the scale factors (PM6-ORG).
     steric_pairs = False
 
+    periodic_corrections = True
+
     def core_core(self, za, zb, r, gab, tore_a, tore_b, params=None):
         return pm6_core_core(self.core_parameters() if params is None else params, za, zb, r, gab, tore_a, tore_b,
                              self.average_missing_pairs, self.steric_pairs)
 
 
-def _corrections(model, data: AtomicGraph, pos: Tensor) -> Tensor:
+def _periodic_structures(data: AtomicGraph) -> Optional[Tensor]:
+    """The mask of the structures of a batch that are periodic cells (``None`` when there are none)."""
+    periodic = periodic_structures(data)
+    return periodic if periodic is not None and bool(periodic.any()) else None
+
+
+def _correction_inputs(model, pos: Tensor):
+    """The constants of the correction terms (in the dtype of ``pos``) and the flags of their smooth forms."""
     names = ("YNE", "DISP", "HBOND") + (("HH_SHORT",) if model.hh_short else ())
     constants = [model.correction_constants(name).to(pos.dtype) for name in names]
     flags = (model.yne_switch == "smooth", model.hbond_switch == "smooth", model.hbond_torsion == "smooth")
+    return constants, flags
+
+
+def _corrections(model, data: AtomicGraph, pos: Tensor) -> Tensor:
+    periodic = _periodic_structures(data)
+    if periodic is None:
+        return _molecular_corrections(model, data, pos, data.batch)
+    # the molecules of the batch as without cells, each cell with the images of its atoms
+    batch = data.batch.long()
+    out = _molecular_corrections(model, data, pos, torch.where(periodic[batch], -1, batch))
+    return out + _cell_corrections(model, data, pos, periodic)
+
+
+def _molecular_corrections(model, data: AtomicGraph, pos: Tensor, batch: Tensor) -> Tensor:
+    """The corrections of the molecules of a batch per atom (``batch`` -1 marks atoms to skip)."""
+    constants, flags = _correction_inputs(model, pos)
     if pos.is_cuda:
         # on a GPU the terms (small, with host searches per molecule) run on the host: the positions and constants
         # go there in one copy, the per-atom result comes back in one (with derivatives)
         flat = torch.cat([pos.reshape(-1)] + constants).cpu()
         parts = flat.split([pos.numel()] + [c.numel() for c in constants])
-        ids = torch.stack([data.atomic_numbers.long(), data.batch.long()]).cpu()
+        ids = torch.stack([data.atomic_numbers.long(), batch.long()]).cpu()
         out = batch_corrections(model.correction_kind, ids[0].tolist(), parts[0].view(pos.shape), ids[1],
                                 data.num_graphs, correction_tables(torch.device("cpu"), pos.dtype),
                                 model.peptide_barrier,
                                 *parts[1:4], *flags, parts[4] if model.hh_short else None)
         return out.to(pos.device)
-    return batch_corrections(model.correction_kind, data.atomic_numbers.tolist(), pos, data.batch, data.num_graphs,
+    return batch_corrections(model.correction_kind, data.atomic_numbers.tolist(), pos, batch, data.num_graphs,
                              correction_tables(pos.device, pos.dtype), model.peptide_barrier, *constants[:3], *flags,
                              constants[3] if model.hh_short else None)
+
+
+def _cell_corrections(model, data: AtomicGraph, pos: Tensor, periodic: Tensor) -> Tensor:
+    """The corrections of the periodic cells of a batch per atom (zero on the other atoms), by the rules of
+    :func:`~.corrections.periodic_corrections`."""
+    constants, flags = _correction_inputs(model, pos)
+    host = torch.device("cpu")
+    # the terms run on the host, as for molecules on a GPU (the copies keep the derivatives)
+    constants = [c.to(host) for c in constants]
+    tables = correction_tables(host, pos.dtype)
+    z_all = data.atomic_numbers.tolist()
+    out = pos.new_zeros(pos.shape[0])
+    for b in periodic.nonzero().flatten().tolist():
+        idx = (data.batch == b).nonzero().squeeze(-1)
+        if idx.numel() == 0:
+            continue
+        e = periodic_corrections(model.correction_kind, [z_all[i] for i in idx.tolist()], pos[idx].to(host),
+                                 data.cell[b].to(host, pos.dtype), data.pbc[b].cpu(), tables, model.peptide_barrier,
+                                 *constants[:3], *flags, constants[3] if model.hh_short else None,
+                                 adjacent_cells=model.lattice_sum != "ewald")
+        out = out.index_add(0, idx, e.to(pos.device))
+    return out
+
+
+def _d3_reach(d3) -> float:
+    """The range (Angstrom) of the D3 edges of a cell summed over every image: the pair and three-body cutoffs of
+    ``d3`` and its coordination numbers to 40 bohr (the standard periodic range where its own is wider)."""
+    return max(d3.cutoff_pair, d3.cutoff_triple, min(d3.cutoff_cn, 40.0 * d3.bohr))
+
+
+def _d3_edges(data: AtomicGraph, pos: Tensor, src: Tensor, dst: Tensor, periodic: Tensor, ewald: bool,
+              reach: float) -> Tuple[Tensor, Tensor]:
+    """The D3 edges and vectors of a batch with periodic cells: the pairs ``src``, ``dst`` of every molecule and in
+    every cell either (``ewald`` false) the edges of :func:`~.corrections.nearest_pairs`, each pair of different
+    atoms once at its nearest image and none of an atom with its own images, or (``ewald``) each pair of an atom
+    with an atom or image closer than ``reach``, its own images included."""
+    keep = ~periodic[data.batch[src]]
+    srcs, dsts = [src[keep]], [dst[keep]]
+    vecs = [pos[dsts[0]] - pos[srcs[0]]]
+    for b in periodic.nonzero().flatten().tolist():
+        idx = (data.batch == b).nonzero().squeeze(-1)
+        cell = data.cell[b].to(pos.dtype)
+        if ewald:
+            i, j, move = lattice_pairs(pos[idx], cell, data.pbc[b], reach)
+        else:
+            i, j, move = nearest_pairs(pos[idx], cell, data.pbc[b])
+        srcs.append(idx[i])
+        dsts.append(idx[j])
+        vecs.append(pos[idx[j]] - pos[idx[i]] + move.to(pos.device, pos.dtype) @ cell)
+    return torch.stack([torch.cat(srcs), torch.cat(dsts)]), torch.cat(vecs)
 
 
 @register_model("pm3")
@@ -77,6 +160,7 @@ class PM3(NDDO):
     correction_groups = ("HH_SHORT",)
     core_form = 1
     peptide_barrier = 7.1853
+    periodic_corrections = True
 
     def core_core(self, za, zb, r, gab, tore_a, tore_b, params=None):
         return pm3_core_core(self.core_parameters() if params is None else params, za, zb, r, gab, tore_a, tore_b)
@@ -155,8 +239,13 @@ class PM6ORG(_PM6Family):
         from xnn.common.models.electrostatics import all_pairs
         from xnn.common.models.ops import scatter_sum  # noqa: F401
         src, dst = all_pairs(data.batch)
-        edge_index = torch.stack([src, dst])
-        vec = pos[dst] - pos[src]
+        periodic = _periodic_structures(data)
+        if periodic is None:
+            edge_index = torch.stack([src, dst])
+            vec = pos[dst] - pos[src]
+        else:
+            edge_index, vec = _d3_edges(data, pos, src, dst, periodic, self.lattice_sum == "ewald",
+                                        _d3_reach(self.d3))
         b = data.num_graphs
         zero_cell = torch.zeros((b, 3, 3), dtype=pos.dtype, device=pos.device)
         no_pbc = torch.zeros((b, 3), dtype=torch.bool, device=pos.device)
