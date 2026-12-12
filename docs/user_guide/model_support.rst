@@ -597,8 +597,11 @@ By default, a float32 model keeps these steps in float64 (the Mixed column):
 With ``pure_float32``, the iterative solvers stop at float32 accuracy. The
 induced dipoles of AMOEBA, HIPPO and ByteFF-Pol converge to 1e-6 Debye, the
 charge solves skip their float64 refinement, and the semiempirical SCF uses
-float32 thresholds. Energies and forces stay within a few float32 round-offs
-of the float64 model's.
+float32 thresholds. On the 1,056 neutral closed-shell H, C, N and O molecules of
+GMTKN55 (up to 81 atoms), the energies of the semiempirical methods, the force
+fields and the machine-learned potentials stay within 0.1 kcal/mol of the
+float64 model's for 99 % of the molecules and within 0.5 kcal/mol for all of
+them.
 
 Notes on individual models:
 
@@ -735,6 +738,10 @@ Notes on individual models:
     0.78 for alkanes;
   - 1200 atoms with one core: 0.60 to 0.65 for water clusters, 0.74 to 0.94
     for alkanes.
+
+  Periodic cells run on the reference path and through the MDI engine, which
+  LAMMPS drives with ``fix mdi/qm``. The TorchScript-LAMMPS export covers
+  molecules.
 
   Repeated evaluations of 1000 atoms or more on several CPU threads run
   compiled kernels (see :ref:`howto-fast-paths`). Like MOPAC, the SCF rotates the previous orbitals near convergence instead
