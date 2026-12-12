@@ -77,8 +77,10 @@ def test_pure_float32_makes_no_float64_and_matches_float64(cls, periodic, use_fa
         yardstick = float((default[key].double() - exact[key]).abs().max())
         assert error <= 3.0 * yardstick + 16.0 * EPS * scale, (key, error, yardstick)
     if periodic:
+        # the stress is small against the sums that make it, so it gets the same yardstick
         error = float((pure["stress"].double() - exact["stress"]).abs().max())
-        assert error <= 64.0 * EPS * float(exact["stress"].abs().max())
+        yardstick = float((default["stress"].double() - exact["stress"]).abs().max())
+        assert error <= 3.0 * yardstick + 16.0 * EPS * float(exact["stress"].abs().max()), (error, yardstick)
 
 
 def test_pure_float32_leaves_a_float64_model_alone():
