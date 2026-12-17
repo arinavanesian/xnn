@@ -245,9 +245,11 @@ class RadialNet(e3nn_nn.FullyConnectedNet, FastPathModule):
     recompute : str
         ``"auto"`` (default): recompute in evaluation mode from
         :data:`RECOMPUTE_MIN_EDGES` edges; ``"on"``: whenever a gradient is
-        needed; ``"off"``: never. Set with :func:`set_recompute_radial`.
+        needed; ``"off"``: never. Set with :func:`~xnn.gnn.models.set_recompute_radial`.
     """
 
+    #: recomputes its hidden layers on request (see set_recompute_radial)
+    radial_recompute = True
     recompute: str
 
     def __init__(self, hs, act=None, variance_in=1, variance_out=1, out_act=False):
@@ -415,29 +417,3 @@ class RadialNet(e3nn_nn.FullyConnectedNet, FastPathModule):
                     y = y.index_select(1, out_index)
                 y = y * out_scale
         return y.reshape(lead + y.shape[-1:])
-
-def set_recompute_radial(model: nn.Module, recompute="auto") -> nn.Module:
-    """Choose when the radial networks of ``model`` recompute their hidden layers.
-
-    Parameters
-    ----------
-    model : torch.nn.Module
-        Any model; every :class:`RadialNet` in it is set, and every other module
-        that declares ``radial_recompute`` (the TensorNet filter networks, the PaiNN
-        filters).
-    recompute : bool or str
-        ``"auto"`` (default), ``True`` (whenever a gradient is needed) or
-        ``False`` (never); see :class:`RadialNet`.
-
-    Returns
-    -------
-    torch.nn.Module
-        ``model``.
-    """
-    modes = {"auto": "auto", True: "on", False: "off"}
-    if recompute not in modes:
-        raise ValueError(f"recompute must be 'auto', True or False, got {recompute!r}")
-    for module in model.modules():
-        if isinstance(module, RadialNet) or getattr(type(module), "radial_recompute", False):
-            module.recompute = modes[recompute]
-    return model

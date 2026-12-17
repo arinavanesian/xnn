@@ -37,14 +37,15 @@ none between an atom and its own images. The Coulomb terms: every image, in one 
   reaches ``(c + s) / 2`` with zero slope at ``c`` and stays there. The nearest image of a pair takes these
   values as they are, at any distance. Every other image and an atom's own images take them less the
   point-charge value at ``(c + s) / 2``, so their terms end at ``c`` with zero slope; these constants cancel in
-  a neutral cell. Between an atom and its own images the two-electron integrals ``(mu nu|la si)`` of two
-  different orbitals on each side count twice. The energy has a step where an image pair crosses ``s`` unless
+  a neutral cell. The energy has a step where an image pair crosses ``s`` unless
   the terms of the method are point-charge values there (they are not for PM3 and PM6 with one or two periodic
   axes).
 * With the Ewald sum (cells with three periodic axes) the point-charge values ``e^2 / R`` of the Coulomb terms
   are summed over every translation (:func:`~.dftb.ewald_matrix`), and the image pairs within ``c`` add what the
   terms above differ from these values by: nothing from the distance where they are point-charge values. There
-  is no reduced distance, no constant and no other weight of an atom's own images.
+  is no reduced distance and no constant.
+* In both sums an atom and its own image take their integrals as any other pair does, so the energy does not
+  depend on the orientation of the cell (MOPAC counts some of them twice, in its Cartesian frame).
 
 The translations are chosen at the detached geometry and the shifts are formed from the cell, so the derivatives
 with respect to the positions and to a strain of the cell follow by autograd.
@@ -91,9 +92,6 @@ _WITHIN_TO, _WITHIN_WIDTH = 7.0, 0.22
 # Coulomb terms of an image pair are point-charge values at a reduced distance
 _POINT_FROM = 17.0
 _POINT_SHARE = 2.0 / 3.0
-# the real-space sums: weight of the two-electron integrals (mu nu|la si) with mu != nu and la != si between an
-# atom and its own images (1 is the consistent sum, the one of the Ewald sums)
-_OWN_OFF_DIAGONAL = 2.0
 # from this distance the blended integrals of core.feather are point-charge values exactly, and from the next the
 # pair kernel has no overlap
 _FEATHER_POINT = 7.0
@@ -109,6 +107,10 @@ _EWALD_SPLIT = EWALD_SPLIT
 # derivatives (the graph of the pair kernel takes several times these values); above it the derivative pass forms
 # their terms again
 _KEPT_INTEGRALS = 10_000_000
+# image pairs through the pair kernel at once: as many as hold this many two-electron integrals (20 000 pairs of
+# two atoms with s and p orbitals), at least the chunk of two atoms with d orbitals and at most _CHUNK_MOST
+_CHUNK_VALUES = 20000 * 16 * 16
+_CHUNK_LEAST, _CHUNK_MOST = 1250, 262144
 # image pairs whose core-core function the derivative pass forms again at once
 _CORE_CHUNK = 200_000
 
@@ -274,6 +276,18 @@ def image_pairs(positions: Tensor, lattice: Lattice, pair_a: Tensor, pair_b: Ten
             own.append(flags(int(a.shape[0]), True))
     return Images(torch.cat(atoms_a), torch.cat(atoms_b), torch.cat(slots), torch.cat(shifts), torch.cat(nearest),
                   torch.cat(own))
+
+
+def _pair_chunk(ka: int, kb: int) -> int:
+    """The image pairs of atoms with ``ka`` and ``kb`` orbitals that pass the pair kernel at once: pairs of
+    small atoms in large chunks, so their many operations stay few."""
+    return max(_CHUNK_LEAST, min(_CHUNK_MOST, _CHUNK_VALUES // (ka * kb) ** 2))
+
+
+def _own_integrals(W: Tensor) -> Tensor:
+    """The two-electron integrals ``(R, k, k, k, k)`` of atoms with their own images and with the opposite
+    images: the same integrals with the two atoms' roles exchanged, summed."""
+    return W + W.permute(0, 3, 4, 1, 2)
 
 
 def _share(r: Tensor, form: str, three: Optional[Tensor]) -> Optional[Tensor]:
@@ -652,7 +666,7 @@ def assemble(qt: Dict[str, Tensor], tables: Dict[str, Dict[str, Tensor]], c: Dic
     # with an Ewald sum the core-core function of the image pairs leaves no graph (see _core_energies)
     streamed = ewald
     for ka, kb, rows, g, s_term, x_term in jobs:
-        chunk = 20000 if max(ka, kb) < 9 else 1250                       # PAIR_CHUNK, PAIR_CHUNK // 16
+        chunk = _pair_chunk(ka, kb)
         again = recompute and not x_term
         if again:
             rows = rows[torch.argsort(slot[rows], stable=True)]          # few slots in a chunk
@@ -703,11 +717,7 @@ def assemble(qt: Dict[str, Tensor], tables: Dict[str, Dict[str, Tensor]], c: Dic
                 if energy is not None:
                     core_pair.index_add_(0, at, energy)
             else:
-                # with the opposite translation: the same integrals with the two atoms' roles exchanged
-                both = W + W.permute(0, 3, 4, 1, 2)
-                if not ewald and _OWN_OFF_DIAGONAL != 1.0:
-                    off = 1.0 - torch.eye(ka, dtype=dtype, device=device)
-                    both = both * (1.0 + (_OWN_OFF_DIAGONAL - 1.0) * off[:, :, None, None] * off[None, None, :, :])
+                both = _own_integrals(W)
                 own_c.index_add_(0, to, torch.nn.functional.pad(both, [0, k - ka] * 4))
                 own_h.index_add_(0, to, attract_a + attract_b)
                 if blocks is not None:

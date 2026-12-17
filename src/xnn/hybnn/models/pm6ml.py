@@ -14,6 +14,10 @@ Novacek and Rezac, J. Chem. Theory Comput. 21, 678 (2025). The energy is the sum
 The correction sees the elements only; the total charge and the spin enter through PM6.
 The published correction covers H, Li, C, N, O, F, Na, Mg, P, S, Cl, K, Ca, Br and I.
 
+A periodic cell is evaluated at the Gamma point: PM6 with its lattice sums (``lattice_sum`` and
+``lattice_cutoff`` of :class:`~xnn.sqmnn.models.methods.PM6`), D3 and the correction over the
+periodic images within their cutoffs.
+
 The authors distribute the published correction under the Academic Software License (no
 commercial use). xnn does not ship it: ``PM6ML.from_pretrained("pm6-ml")`` downloads it on
 first use and states the terms. :func:`correction_from_checkpoint` reads such a TorchMD-Net
@@ -33,7 +37,6 @@ from xnn.common.models.dispersion import DispersionCorrection
 from xnn.common.models.hub import ModelFormat, register_format
 from xnn.common.models.registry import register_model
 from xnn.sqmnn.common.constants import EV_TO_KCAL
-from xnn.sqmnn.models.core import require_molecular
 from xnn.sqmnn.models.methods import PM6
 from xnn.trfnn.models.et import EquivariantTransformer
 
@@ -79,8 +82,6 @@ class _CorrectedPM6(InteratomicPotential):
         return self.pm6
 
     def forward(self, data: AtomicGraph) -> Dict[str, Tensor]:
-        # the correction has no lattice sums, so a periodic PM6 energy would carry a molecular correction
-        require_molecular(data, "PM6 with a machine-learned correction")
         out = dict(self._pm6()(data))
         ml = self.correction(data)
         energy_ml = ml["energy"] * self.scale
@@ -198,7 +199,7 @@ class PM6ML(DispersionCorrection):
         return self.term
 
     def forward(self, data: AtomicGraph) -> Dict[str, Tensor]:
-        """PM6-ML energies of a batch of molecules; see the class docstring for the outputs."""
+        """PM6-ML energies of a batch of molecules or periodic cells; see the class docstring for the outputs."""
         if not torch.jit.is_scripting():
             missing = sorted(set(torch.unique(data.atomic_numbers).tolist()) - set(self.elements))
             if missing:
