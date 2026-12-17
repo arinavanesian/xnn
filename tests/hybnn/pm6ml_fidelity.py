@@ -3,7 +3,8 @@
 :func:`compare`: the checkpoint is read by TorchMD-Net (``load_model``, its inputs are the atom
 types of :data:`~xnn.hybnn.models.pm6ml.ATOM_TYPES`) and by
 :func:`~xnn.hybnn.models.pm6ml.correction_from_checkpoint`; energies (kJ/mol) and forces of both
-are compared in the requested dtype.
+are compared in the requested dtype, on molecules and on periodic cells (:data:`CELLS`, given to
+TorchMD-Net as its box).
 
 :func:`compare_mopac_ml`: the MOPAC-ML program (``XNN_MOPAC_ML`` names its executable) runs as an
 external program on :data:`MOLECULES` at a tight SCF convergence; its heats of formation and
@@ -39,6 +40,30 @@ STRUCTURES = {
     "ions": ([3, 11, 19, 12, 20, 8, 1, 1], [[0.0, 0.0, 0.0], [4.0, 0.0, 0.0], [0.0, 4.2, 0.0],
                                             [0.0, 0.0, 4.1], [3.9, 3.9, 0.0], [2.0, 2.0, 2.0],
                                             [2.6, 2.4, 2.6], [1.4, 2.6, 1.5]]),
+}
+
+
+def _cell_atoms(cell, n, seed):
+    """``n`` atoms of the covered elements spread over ``cell`` (rows are lattice vectors), at least 0.95
+    Angstrom from each other and from every periodic image."""
+    rng = np.random.default_rng(seed)
+    cell = np.asarray(cell, dtype=float)
+    shifts = np.array([[i, j, k] for i in (-1, 0, 1) for j in (-1, 0, 1) for k in (-1, 0, 1)]) @ cell
+    pos = []
+    while len(pos) < n:
+        x = rng.uniform(0.0, 1.0, 3) @ cell
+        if all(np.linalg.norm(x - p + shifts, axis=1).min() > 0.95 for p in pos):
+            pos.append(x)
+    z = rng.choice([1, 1, 1, 6, 7, 8, 9, 16, 17, 11], size=n)
+    return [int(a) for a in z], np.array(pos)
+
+
+#: Periodic cells in the reduced form TorchMD-Net takes, every width at least twice the cutoff: atomic numbers,
+#: positions and lattice vectors (rows, Angstrom).
+CELLS = {
+    "cubic cell": (*_cell_atoms(np.diag([10.2, 10.2, 10.2]), 14, 1), np.diag([10.2, 10.2, 10.2])),
+    "skewed cell": (*_cell_atoms([[10.4, 0.0, 0.0], [1.1, 10.6, 0.0], [-0.9, 1.3, 10.8]], 14, 2),
+                    np.array([[10.4, 0.0, 0.0], [1.1, 10.6, 0.0], [-0.9, 1.3, 10.8]])),
 }
 
 
@@ -128,11 +153,18 @@ def compare(path, dtype=torch.float64):
     ref = upstream(path, dtype)
     model = correction_from_checkpoint(path).to(dtype)
     rows = {}
-    for name, (z, pos) in STRUCTURES.items():
+    cases = [(name, z, pos, None) for name, (z, pos) in STRUCTURES.items()]
+    cases += [(name, z, pos, cell) for name, (z, pos, cell) in CELLS.items()]
+    for name, z, pos, cell in cases:
         p = torch.tensor(np.asarray(pos), dtype=dtype)
         types = torch.tensor([ATOM_TYPES[int(a)] for a in z])
-        e_ref, f_ref = ref(types, p.clone().requires_grad_(True), torch.zeros(len(z), dtype=torch.long))
-        graph = structure_to_graph({"pos": p, "atomic_numbers": np.asarray(z)}, model.cutoff)
+        structure = {"pos": p, "atomic_numbers": np.asarray(z)}
+        box = None
+        if cell is not None:
+            box = torch.tensor(cell, dtype=dtype)
+            structure.update(cell=box, pbc=torch.tensor([True, True, True]))
+        e_ref, f_ref = ref(types, p.clone().requires_grad_(True), torch.zeros(len(z), dtype=torch.long), box=box)
+        graph = structure_to_graph(structure, model.cutoff)
         graph.pos.requires_grad_(True)
         e = model(graph)["energy"].sum()
         (g,) = torch.autograd.grad(e, graph.pos)

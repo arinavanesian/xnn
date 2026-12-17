@@ -97,6 +97,33 @@ def _rel(a, b):
     return float((a.detach() - b.detach()).abs().max() / scale)
 
 
+@pytest.fixture(params=["lanes", "factor", "tiles"])
+def cpu_path(request, monkeypatch):
+    """The CPU three-body path of a test: the lane kernels on the dense C6 matrix or on its factor rows (their
+    calls counted; with the factor rows the direct paths also form the pair C6 per edge, as above
+    MAX_DENSE_ATOMS atoms), or the compiled tiles with the lanes turned off."""
+    from xnn.common import cpu_kernels
+    from xnn.common.models import dispersion_fast
+    from xnn.common.models.dispersion_fast import atm_lanes, cpu, d3_direct, d4_direct
+    calls = []
+    if request.param in ("lanes", "factor"):
+        if not cpu_kernels.available():
+            pytest.skip("CPU kernels do not build here")
+        name = "_backward" if request.param == "lanes" else "_backward_f"
+        original = getattr(atm_lanes, name)
+        monkeypatch.setattr(atm_lanes, name, lambda *a, **k: calls.append(1) or original(*a, **k))
+    if request.param in ("factor", "tiles"):
+        monkeypatch.setattr(dispersion_fast, "LANE_BUFFER_BYTES", 0)
+    if request.param == "factor":
+        for module in (cpu, d3_direct, d4_direct):
+            monkeypatch.setattr(module, "MAX_DENSE_ATOMS", 0)
+    if request.param == "tiles":
+        if not _cpu_compiles():
+            pytest.skip("torch.compile produces no CPU code here")
+        monkeypatch.setattr(cpu_kernels, "available", lambda: False)
+    return request.param, calls
+
+
 # the ATM kernels
 @needs_gpu
 @pytest.mark.parametrize("system", list(SYSTEMS))
@@ -247,11 +274,12 @@ def test_fast_eeq_charges_match_the_reference(system, solver):
 def test_cpu_fast_request_runs_the_reference_elsewhere():
     """On a CPU a fast request takes the C++ kernels where they build, else the compiled three-body
     tiles where torch.compile produces code, else the reference; the results are the reference's."""
+    from xnn.common import cpu_kernels
     from xnn.common.models.dispersion_fast import cpu
     model = _model("d4", device="cpu")
     g = _graph(model, "small_cell", device="cpu")
     ref, out = _pair(model, g)
-    assert model.model.term.fast_active == (cpu.available() or _cpu_compiles())
+    assert model.model.term.fast_active == (cpu.available() or cpu_kernels.available() or _cpu_compiles())
     for key in ("energy", "forces", "stress"):
         assert _rel(out[key], ref[key]) < 1e-12, key
 
@@ -259,12 +287,10 @@ def test_cpu_fast_request_runs_the_reference_elsewhere():
 @pytest.mark.parametrize("method", ["d3", "d4"])
 @pytest.mark.parametrize("system", ["small_cell", "cluster"])
 @pytest.mark.parametrize("width", [0.0, 1.0])
-def test_cpu_three_body_matches_the_reference(method, system, width, monkeypatch):
-    """The compiled CPU three-body tiles give the reference's energies, atomic energies,
+def test_cpu_three_body_matches_the_reference(method, system, width, cpu_path, monkeypatch):
+    """The CPU three-body lanes and compiled tiles give the reference's energies, atomic energies,
     forces and stress (repeated-atom triangles of the periodic cell included), with the
     forces from autograd (the written-out forces of the direct paths turned off)."""
-    if not _cpu_compiles():
-        pytest.skip("torch.compile produces no CPU code here")
     model = _model(method, device="cpu", switch_width_triple=width)
     monkeypatch.setattr(type(model.model.term), "direct_applies", lambda self, data, use_fast: False)
     g = _graph(model, system, device="cpu")
@@ -276,6 +302,7 @@ def test_cpu_three_body_matches_the_reference(method, system, width, monkeypatch
     keys = ("energy", "node_energy", "forces") + (("stress",) if system != "cluster" else ())
     for key in keys:
         assert _rel(out[key], ref[key]) < 1e-12, key
+    assert bool(cpu_path[1]) is (cpu_path[0] != "tiles")
 
 
 @pytest.fixture
@@ -293,14 +320,12 @@ _DAMPINGS = {"bj": {}, "zero": {}, "mzero": {"bet": 0.1}, "op": {"bet": 6.0}}
 
 @pytest.mark.parametrize("method", ["d3", "d4"])
 @pytest.mark.parametrize("direct", [False, True])
-def test_cpu_three_body_small_inputs(method, direct, monkeypatch):
-    """The compiled CPU tiles on the smallest inputs give the reference's energies and forces: a dimer
-    (no triangle), a linear trimer (one tile job, padded to two) and a one-water cell (every atom's own
-    images), unswitched cutoffs, through autograd and through the written-out forces of the dense and the
-    tile paths."""
+def test_cpu_three_body_small_inputs(method, direct, cpu_path, monkeypatch):
+    """The CPU three-body lanes and compiled tiles on the smallest inputs give the reference's energies and
+    forces: a dimer (no triangle), a linear trimer (one tile job, padded to two) and a one-water cell (every
+    atom's own images), unswitched cutoffs, through autograd and through the written-out forces of the dense
+    and the three-body paths."""
     from xnn.common.models.dispersion_fast import d3_direct, d4_direct
-    if not _cpu_compiles():
-        pytest.skip("torch.compile produces no CPU code here")
     model = _model(method, device="cpu", switch_width_pair=0.0, switch_width_triple=0.0)
     if not direct:
         monkeypatch.setattr(type(model.model.term), "direct_applies", lambda self, data, use_fast: False)
@@ -320,10 +345,11 @@ def test_cpu_three_body_small_inputs(method, direct, monkeypatch):
 
 def test_direct_paths_step_aside(monkeypatch):
     """The written-out forces decline where they do not apply: trained parameters, a structure beyond the
-    tile path's dense C6 arrays; the optional C++ kernels decline for trained parameters, too many atoms with
-    a three-body term, the large EEQ regime, a cell outside the dense regime and a cell with the tail
-    correction (decisions only: nothing is built)."""
-    from xnn.common.models import cpu_extension
+    tile path's dense C6 arrays where no lane kernels build (with them, any size); the optional C++ kernels
+    decline for trained parameters, too many atoms with a three-body term, the large EEQ regime, a cell outside
+    the dense regime and a cell with the tail correction (decisions only: nothing is built)."""
+    from xnn.common import cpu_kernels
+    from xnn.common.models import cpu_extension, dispersion_fast
     from xnn.common.models.dispersion_fast import cpu, d3_direct, d4_direct
     if not _cpu_compiles():
         pytest.skip("torch.compile produces no CPU code here")
@@ -336,6 +362,8 @@ def test_direct_paths_step_aside(monkeypatch):
         assert term.direct_applies(g, True) and not trained.direct_applies(g, True)
         with monkeypatch.context() as m:
             m.setattr(cpu, "MAX_DENSE_ATOMS", 4)
+            assert term.direct_applies(g, True) is cpu_kernels.available()
+            m.setattr(dispersion_fast, "lanes_apply", lambda n: False)
             assert not term.direct_applies(g, True)
         with monkeypatch.context() as m:
             m.setattr(cpu_extension, "enabled", lambda: True)
@@ -352,6 +380,71 @@ def test_direct_paths_step_aside(monkeypatch):
                 assert not term._cpp_direct(g)
                 term.auto_large_periodic, term.tail_correction = 100000, True
                 assert term._periodic(g) and not term._cpp_direct(g)
+
+
+@pytest.mark.parametrize("method", ["d3", "d4"])
+def test_cpu_auto_takes_the_lanes_at_every_size(method, monkeypatch):
+    """On a CPU where the lanes build, ``use_fast="auto"`` takes the fast paths of a term with a three-body
+    term at every size; without the lanes, or with ``s9 = 0``, from the edge threshold."""
+    from xnn.common import cpu_kernels
+    from xnn.common.models import dispersion_fast
+    if not cpu_kernels.available():
+        pytest.skip("CPU kernels do not build here")
+    model = _model(method, device="cpu")
+    corr = model.model
+    fast.set_use_fast(model, "auto")
+    s = _water(2, False)
+    s["pos"] = torch.tensor(s["pos"], dtype=torch.float64)
+    g = structure_to_graph(s, corr.cutoff, device="cpu")
+    assert g.edge_index.shape[1] < dispersion_fast.AUTO_POLICY.cpu_min_edges_float64
+    corr._select_fast(g)
+    assert corr.term.fast_active
+    with monkeypatch.context() as m:
+        m.setattr(dispersion_fast, "lanes_apply", lambda n: False)
+        corr._select_fast(g)
+        assert not corr.term.fast_active
+    with torch.no_grad():
+        corr.term.s9.fill_(0.0)
+    corr._select_fast(g)
+    assert not corr.term.fast_active
+
+
+def test_lane_threads_follow_the_buffer_budget(monkeypatch):
+    """The lanes run on as many threads as copies of the ``(N, N)`` gradients fit the budget."""
+    from xnn.common.models import dispersion_fast
+    threads = torch.get_num_threads()
+    torch.set_num_threads(4)
+    try:
+        monkeypatch.setattr(dispersion_fast, "LANE_BUFFER_BYTES", 10 * 10 * 8 * 3)
+        assert dispersion_fast.lane_threads(10, 0) == 4
+        assert dispersion_fast.lane_threads(10, 1) == 3 and dispersion_fast.lane_threads(10, 2) == 1
+        assert dispersion_fast.lane_threads(13, 2) == 0 and dispersion_fast.lane_threads(1, 1) == 4
+    finally:
+        torch.set_num_threads(threads)
+
+
+@pytest.mark.parametrize("method", ["d3", "d4"])
+def test_cpu_training_takes_the_lanes_or_the_reference(method, monkeypatch):
+    """On a CPU a training step takes the three-body lanes (they give second derivatives) wherever the CPU
+    kernels build, and the reference elsewhere; outside training the compiled tiles take over there."""
+    from xnn.common import cpu_kernels
+    from xnn.common.models import dispersion_fast
+    if not cpu_kernels.available():
+        pytest.skip("CPU kernels do not build here")
+    term = _model(method, device="cpu").model.term.train()
+    trained = _model(method, device="cpu", trainable=True).model.term
+    with torch.enable_grad():
+        assert dispersion_fast.lanes_apply(12) and term._fast_three_body_allowed(False, 12)
+        assert not trained._fast_three_body_allowed(False, 12)
+        # the dense lanes need one thread's copies of the C6 gradient and its tangent; the factor lanes take
+        # every size
+        monkeypatch.setattr(dispersion_fast, "LANE_BUFFER_BYTES", 12 * 12 * 8 * 2 - 1)
+        assert not dispersion_fast.dense_lanes_apply(12) and dispersion_fast.dense_lanes_apply(11)
+        assert dispersion_fast.lanes_apply(12) and term._fast_three_body_allowed(False, 12)
+        # without CPU kernels a training step takes the reference, an evaluation the tiles
+        monkeypatch.setattr(cpu_kernels, "available", lambda: False)
+        assert not term._fast_three_body_allowed(False, 12) and term._fast_three_body_allowed(True, 12)
+        assert term.eval()._fast_three_body_allowed(False, 12) is _cpu_compiles()
 
 
 @pytest.mark.parametrize("damping", list(_DAMPINGS))
@@ -405,15 +498,18 @@ def test_d3_cpu_kernels_float32_is_at_least_as_accurate(cpu_kernels):
 
 
 def test_d3_cpu_kernels_step_aside(cpu_kernels):
-    """Trained parameters and training steps keep the reference (the kernels' gradient is differentiable
-    once); elements without reference data raise as the reference does."""
+    """Trained parameters and training steps leave the kernels (their gradient is differentiable once): a
+    training step takes the three-body lanes, which form no C6 matrix, or the reference, which does; elements
+    without reference data raise as the reference does."""
+    from xnn.common.models.dispersion_fast import lanes_apply
     model = _model("d3", device="cpu", trainable=True)
     fast.set_use_fast(model, True)
     assert not model.model.term.cpu_kernels_apply(10)
     model = _model("d3", device="cpu").train()
     fast.set_use_fast(model, True)
-    out = model(_graph(model, "cluster", device="cpu"))
-    assert out["c6_matrix"].numel() > 0
+    g = _graph(model, "cluster", device="cpu")
+    out = model(g)
+    assert (out["c6_matrix"].numel() == 0) is lanes_apply(g.num_nodes)
     model.eval()
     g = _graph(model, "cluster", device="cpu")
     g.atomic_numbers = g.atomic_numbers.clone()
@@ -488,19 +584,21 @@ def test_cpu_kernels_form_forces_and_stress_directly(method, dtype, monkeypatch,
 
 @pytest.mark.parametrize("damping", list(_DAMPINGS))
 @pytest.mark.parametrize("s9", [0.0, 1.0])
-def test_d3_pytorch_direct_path_matches_the_reference(damping, s9, monkeypatch):
+@pytest.mark.parametrize("kept", [False, True])
+def test_d3_pytorch_direct_path_matches_the_reference(damping, s9, kept, cpu_path, monkeypatch):
     """With the C++ kernels off, a standalone D3 term forms its forces and stress in PyTorch without an
-    autograd pass (dispersion_fast.d3_direct; with a three-body term on the compiled tiles of atm_cpu with
-    their analytic gradient): the reference's energies, forces, stress and features for every damping, on
+    autograd pass (dispersion_fast.d3_direct; with a three-body term on the CPU lanes or the compiled tiles,
+    with their gradient): the reference's energies, forces, stress and features for every damping, on
     molecules, a small cell with repeated-atom triangles, a one-water cell (every atom's own images inside the
-    three-body cutoff) and a molecule-plus-cell batch."""
+    three-body cutoff) and a molecule-plus-cell batch, with the edge vectors kept or formed in each block."""
     from xnn.common.data import collate
     from xnn.common.models.dispersion_fast import d3_direct
-    if s9 != 0.0 and not _cpu_compiles():
-        pytest.skip("torch.compile produces no CPU code here")
     calls = []
     original = d3_direct.d3_direct
     monkeypatch.setattr(d3_direct, "d3_direct", lambda *a: calls.append(1) or original(*a))
+    monkeypatch.setattr(d3_direct, "PAIR_BLOCK", 97)          # the cells' edges in several blocks
+    if not kept:                                               # each pass forms its blocks' edge vectors
+        monkeypatch.setattr(d3_direct, "PAIR_BLOCKS_FROM", 0)
     model = _model("d3", device="cpu", damping=damping, s9=s9, **_DAMPINGS[damping])
     graphs = [_graph(model, "cluster", device="cpu"), _graph(model, "small_cell", device="cpu")]
     one = {k: (torch.tensor(v) if k in ("pos", "cell") else v) for k, v in _water(1, True).items()}
@@ -516,24 +614,28 @@ def test_d3_pytorch_direct_path_matches_the_reference(damping, s9, monkeypatch):
         for key in keys:
             assert _rel(out[key], ref[key]) < 1e-12, key
     assert len(calls) == len(graphs)
+    assert bool(cpu_path[1]) is (s9 != 0.0 and cpu_path[0] != "tiles")
 
 
 @pytest.mark.parametrize("s9", [0.0, 1.0])
 @pytest.mark.parametrize("tail", [False, True])
-def test_d4_pytorch_direct_path_matches_the_reference(s9, tail, monkeypatch):
+@pytest.mark.parametrize("kept", [False, True])
+def test_d4_pytorch_direct_path_matches_the_reference(s9, tail, kept, cpu_path, monkeypatch):
     """With the C++ kernels off, a standalone D4 term forms its forces and stress in PyTorch without an
     autograd pass through the evaluation (dispersion_fast.d4_direct: the EEQ adjoint, polarizability slopes,
-    compiled three-body tiles with their gradient; for cells the Ewald matrix's derivative): the reference's
-    energies, forces, stress, charges and polarizabilities, for a cluster, a small cell, a one-water cell
-    (every atom's own images inside the three-body cutoff) and a batch of a charged molecule with a cell, with
-    and without the tail correction."""
+    the three-body lanes or compiled tiles with their gradient; for cells the Ewald matrix's derivative):
+    the reference's energies, forces, stress, charges and polarizabilities, for a cluster, a small cell, a
+    one-water cell (every atom's own images inside the three-body cutoff) and a batch of a charged molecule
+    with a cell, with and without the tail correction, in blocks of edges with their vectors kept or formed in
+    each block."""
     from xnn.common.data import collate
-    from xnn.common.models.dispersion_fast import d4_direct
-    if s9 != 0.0 and not _cpu_compiles():
-        pytest.skip("torch.compile produces no CPU code here")
+    from xnn.common.models.dispersion_fast import d3_direct, d4_direct
     calls = []
     original = d4_direct.d4_direct
     monkeypatch.setattr(d4_direct, "d4_direct", lambda *a: calls.append(1) or original(*a))
+    monkeypatch.setattr(d4_direct, "PAIR_BLOCK", 97)
+    if not kept:
+        monkeypatch.setattr(d3_direct, "PAIR_BLOCKS_FROM", 0)
     model = _model("d4", device="cpu", s9=s9, tail_correction=tail)
     molecule = {k: (torch.tensor(v) if k == "pos" else v) for k, v in _water(2, False, seed=1).items()}
     cell = {k: (torch.tensor(v) if k in ("pos", "cell") else v) for k, v in _water(2, True).items()}
@@ -549,6 +651,7 @@ def test_d4_pytorch_direct_path_matches_the_reference(s9, tail, monkeypatch):
         for key in keys:
             assert _rel(out[key], ref[key]) < 1e-10, key
     assert len(calls) == len(graphs)
+    assert bool(cpu_path[1]) is (s9 != 0.0 and cpu_path[0] != "tiles")
 
 
 @pytest.mark.parametrize("periodic", [False, True])
@@ -573,13 +676,16 @@ def test_d4_pytorch_direct_path_float32_charges(periodic, monkeypatch):
 def test_d4_pytorch_direct_path_large_eeq_regime(solver, monkeypatch):
     """The direct path in the large EEQ regime (matrix-free system, its adjoint solve, the derivative of its
     differentiable application in the positions, the EEQ-range edges and the cell) gives the reference's
-    energies, forces, stress and charges, for a cluster and a cell."""
-    from xnn.common.models.dispersion_fast import d4_direct
+    energies, forces, stress and charges, for a cluster, a cell and a batch of two cells, in blocks of edges that
+    form their vectors."""
+    from xnn.common.models.dispersion_fast import d3_direct, d4_direct
     if not _cpu_compiles():
         pytest.skip("torch.compile produces no CPU code here")
     calls = []
     original = d4_direct.d4_direct
     monkeypatch.setattr(d4_direct, "d4_direct", lambda *a: calls.append(1) or original(*a))
+    monkeypatch.setattr(d4_direct, "PAIR_BLOCK", 97)
+    monkeypatch.setattr(d3_direct, "PAIR_BLOCKS_FROM", 0)
     model = _model("d4", device="cpu", regime="large", cutoff_eeq=11.0, eeq_solver=solver)
     tol = 1e-12 if solver == "lu" else 1e-10
     for system in ("cluster", "cell"):
@@ -587,7 +693,15 @@ def test_d4_pytorch_direct_path_large_eeq_regime(solver, monkeypatch):
         ref, out = _pair(model, g)
         for key in ["energy", "node_energy", "energy_3body", "forces", "eeq_charges"] + ["stress"] * (system == "cell"):
             assert _rel(out[key], ref[key]) < tol, key
-    assert len(calls) == 2
+    from xnn.common.data import collate
+    cells = []
+    for seed in (3, 7):
+        s = {k: (torch.tensor(v) if k in ("pos", "cell") else v) for k, v in _water(4, True, seed=seed).items()}
+        cells.append(structure_to_graph(s, model.model.cutoff))
+    ref, out = _pair(model, collate(cells))
+    for key in ["energy", "node_energy", "energy_3body", "forces", "eeq_charges", "stress"]:
+        assert _rel(out[key], ref[key]) < tol, key
+    assert len(calls) == 3
 
 
 def _molecule_batch(model, charge=None):

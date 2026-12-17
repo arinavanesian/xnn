@@ -92,6 +92,52 @@ def test_atomic_adds():
     assert torch.allclose(out - 2.0, 2.0 * (want - 2.0), rtol=1e-13, atol=1e-13)
 
 
+
+@triton.jit
+def _scatter_large(v_ptr, idx_ptr, out_ptr, n, BLOCK: tl.constexpr):
+    e = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    m = e < n
+    tl.atomic_add(out_ptr + tl.load(idx_ptr + e, mask=m, other=0), tl.load(v_ptr + e, mask=m, other=0.0), mask=m,
+                  sem="relaxed")
+
+
+def test_buffers_allocated_zeroed_from_the_size_bound(monkeypatch):
+    """Buffers from ``_LAZY_BYTES`` on come zeroed from the allocator: launches before and after a release add
+    the same as the per-thread zeroed ones."""
+    monkeypatch.setattr(cpu_kernels, "_LAZY_BYTES", 0)
+    torch.manual_seed(2)
+    n, N = 4000, 53
+    v = torch.randn(n, dtype=torch.float64)
+    idx = torch.randint(0, N, (n,))
+    want = torch.zeros(N, dtype=torch.float64).index_add_(0, idx, v)
+    out = torch.zeros(N, dtype=torch.float64)
+    run = cpu_kernels.prepare(_scatter_large, (triton.cdiv(n, 64),), v, idx, out, n, BLOCK=64)
+    src, _ = cpu_kernels.translate(_scatter_large, (v, idx, out, n), {"BLOCK": 64})
+    assert "bytes >= (size_t)0" in src
+    for k in (1, 2):
+        run()
+        assert torch.allclose(out, k * want, rtol=1e-13, atol=1e-13)
+    run.release()
+    run()
+    assert torch.allclose(out, 3 * want, rtol=1e-13, atol=1e-13)
+
+
+def test_released_buffers_are_allocated_again():
+    """A launch after ``release`` allocates and zeroes the buffers of its adds again."""
+    torch.manual_seed(1)
+    n, N = 3000, 29
+    v = torch.randn(n, dtype=torch.float64)
+    idx = torch.randint(0, N, (n,))
+    want = torch.zeros(N, dtype=torch.float64).index_add_(0, idx, v)
+    for _ in range(3):
+        out, tot, cnt = (torch.zeros(k, dtype=torch.float64) for k in (N, 1, 1))
+        run = cpu_kernels.prepare(_scatter, (triton.cdiv(n, 64),), v, idx, out, tot, cnt, n, BLOCK=64)
+        run()
+        run.release()
+        assert torch.allclose(out, want, rtol=1e-13, atol=1e-13)
+        assert torch.allclose(tot, v.sum().reshape(1), rtol=1e-13)
+
+
 @triton.jit
 def _rows(ptr_ptr, val_ptr, y_ptr, BLOCK: tl.constexpr):
     r = tl.program_id(0)

@@ -53,12 +53,20 @@ Conventions worth knowing:
   (the ``ET_old`` of the 2024 paper).
 * The reference standardizes with the dataset mean per *structure* and the
   standard deviation per atom; xnn applies both per atom.
+
+Memory. Every layer forms tensors of 128 to 384 numbers per pair, which the
+backward pass of the forces keeps. With ``recompute`` (see :class:`EquivariantTransformer`) the pair
+sums run in recompute blocks (:func:`~xnn.common.models.recompute.recompute`):
+each block forms its radial basis, cutoff and filters from the pair
+distances, and the backward pass keeps the distances, directions and indices
+of the pairs only.
 """
 # NOTE: no `from __future__ import annotations` here -- PEP 563 stringifies
 # the annotations that TorchScript needs to resolve.
 from typing import Dict, List, Optional, Tuple
 
 import torch
+import torch.nn.functional as tnf
 from torch import Tensor, nn
 
 from xnn.common.data import AtomicGraph
@@ -66,11 +74,20 @@ from xnn.common.featurizers import CosineCutoff, make_radial_basis
 from xnn.common.models.blocks import GatedEquivariantBlock
 from xnn.common.models.fast import FastPathModule
 from xnn.common.models.ops import gather_rows, make_activation, scatter_sum
+from xnn.common.models.recompute import recompute
 from xnn.common.models.registry import register_model
 
 from .base import TransformerPotential
 
 _INFLUENCES = ("both", "keys", "values", "none")
+
+#: Pairs (self pairs included) from which an ET in evaluation mode, or without gradients, runs the pair sums of
+#: the embedding and the update layers in recompute blocks (``recompute="auto"``, see
+#: :func:`~xnn.gnn.models.set_recompute_radial`).
+RECOMPUTE_MIN_PAIRS = 1 << 15
+#: Pairs per recompute block: large enough that a block's atom-sized inputs and outputs stay small next to its pair
+#: work, small enough that its per-pair tensors stay small allocations on a CPU.
+PAIR_BLOCK = 1 << 14
 
 
 def _xavier_zero_bias_(module: nn.Module) -> None:
@@ -105,10 +122,16 @@ class _NeighborEmbedding(nn.Module):
     def forward(self, atomic_numbers: Tensor, x: Tensor, src: Tensor, dst: Tensor,
                 envelope: Tensor, rbf: Tensor) -> Tensor:
         """Combine the intrinsic embedding ``x`` with the filtered neighbor types."""
-        w = self.distance_proj(rbf) * envelope.unsqueeze(-1)
-        msg = w * gather_rows(self.embedding(atomic_numbers), src)
-        neighborhood = scatter_sum(msg, dst, x.shape[0])
+        neighborhood = self.neighborhood(self.embedding(atomic_numbers), src, dst, envelope,
+                                         self.distance_proj(rbf), x.shape[0])
         return self.combine(torch.cat([x, neighborhood], dim=-1))
+
+    def neighborhood(self, types: Tensor, src: Tensor, dst: Tensor, envelope: Tensor,
+                     filters: Tensor, n: int) -> Tensor:
+        """The sum over the pairs given of the neighbor type embeddings ``types`` (per atom) weighed by the
+        distance ``filters`` (per pair) and the cutoff, ``(n, F)``."""
+        w = filters * envelope.unsqueeze(-1)
+        return scatter_sum(w * gather_rows(types, src), dst, n)
 
 
 class _AttentionLayer(nn.Module, FastPathModule):
@@ -195,40 +218,58 @@ class _AttentionLayer(nn.Module, FastPathModule):
         """
         if self.fast_active and not torch.jit.is_scripting():
             return self._forward_fast(x, vec, src, dst, envelope, rbf, direction)
+        q, k, v, vec_dot, vec3 = self.project(x, vec)
+        dk = self.act(self.dk_proj(rbf)) if self.dk_proj is not None else None
+        dv = self.act(self.dv_proj(rbf)) if self.dv_proj is not None else None
+        dx, dvec, attn = self.messages(q, k, v, vec, src, dst, envelope, dk, dv, direction)
+        dx_out, dvec_out = self.update(dx, dvec, vec_dot, vec3)
+        return dx_out, dvec_out, attn
+
+    def project(self, x: Tensor, vec: Tensor) -> Tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
+        """The atom-wise part before the pair sums: queries, keys and values of the layer-normed scalars
+        ``(N, H, d)``, ``(N, H, d)``, ``(N, H, 3d)``, and ``<U_1 v, U_2 v>`` with ``U_3 v``."""
         n, F, H, d = x.shape[0], self.n_features, self.num_heads, self.head_dim
         x = self.layernorm(x)
         q = self.q_proj(x).reshape(n, H, d)
         k = self.k_proj(x).reshape(n, H, d)
         v = self.v_proj(x).reshape(n, H, 3 * d)
         parts = torch.split(self.vec_proj(vec), F, dim=-1)
-        vec1, vec2, vec3 = parts[0], parts[1], parts[2]
-        vec_dot = (vec1 * vec2).sum(dim=1)                         # <U_1 v, U_2 v>
+        vec_dot = (parts[0] * parts[1]).sum(dim=1)                 # <U_1 v, U_2 v>
+        return q, k, v, vec_dot, parts[2]
 
+    def messages(self, q: Tensor, k: Tensor, v: Tensor, vec: Tensor, src: Tensor, dst: Tensor,
+                 envelope: Tensor, dk: Optional[Tensor], dv: Optional[Tensor],
+                 direction: Tensor) -> Tuple[Tensor, Tensor, Tensor]:
+        """The pair sums of eq 7 to 9 over the pairs given (filters ``dk`` ``(P, F)`` and ``dv`` ``(P, 3F)``):
+        ``sum_j A_ij s^3_ij`` ``(N, F)``, the vector messages ``(N, 3, F)`` and the attention ``(P, H)``."""
+        n, F, H, d = q.shape[0], self.n_features, self.num_heads, self.head_dim
         # eq 7 and 8: the distance-filtered dot product of queries and keys
         logits = gather_rows(q, dst) * gather_rows(k, src)
-        if self.dk_proj is not None:
-            logits = logits * self.act(self.dk_proj(rbf)).reshape(-1, H, d)
+        if dk is not None:
+            logits = logits * dk.reshape(-1, H, d)
         attn = self.attn_act(logits.sum(dim=-1))                  # (P, H)
         values = gather_rows(v, src)
         if self.vector_cutoff:
             values = values * envelope[:, None, None]
         else:
             attn = attn * envelope[:, None]
-        if self.dv_proj is not None:
-            values = values * self.act(self.dv_proj(rbf)).reshape(-1, H, 3 * d)
+        if dv is not None:
+            values = values * dv.reshape(-1, H, 3 * d)
         val = torch.split(values, d, dim=-1)                       # s^3, s^1, s^2
         msg_x = val[0] * attn.unsqueeze(-1)
         msg_vec = (gather_rows(vec.reshape(n, 3, H, d), src) * val[1].unsqueeze(1)
                    + val[2].unsqueeze(1) * direction[:, :, None, None])
         dx = scatter_sum(msg_x, dst, n)
         dvec = scatter_sum(msg_vec, dst, n)
+        return dx.reshape(n, F), dvec.reshape(n, 3, F), attn
 
-        # eq 10 and 11
-        outputs = torch.split(self.o_proj(dx.reshape(n, F)), F, dim=-1)
-        o1, o2, o3 = outputs[0], outputs[1], outputs[2]
-        dx_out = vec_dot * o2 + o3
-        dvec_out = vec3 * o1.unsqueeze(1) + dvec.reshape(n, 3, F)
-        return dx_out, dvec_out, attn
+    def update(self, dx: Tensor, dvec: Tensor, vec_dot: Tensor, vec3: Tensor) -> Tuple[Tensor, Tensor]:
+        """Eq 10 and 11: the residuals of the scalars and the vectors from the pair sums."""
+        F = self.n_features
+        outputs = torch.split(self.o_proj(dx), F, dim=-1)
+        dx_out = vec_dot * outputs[1] + outputs[2]
+        dvec_out = vec3 * outputs[0].unsqueeze(1) + dvec
+        return dx_out, dvec_out
 
     @torch.jit.unused
     def _forward_fast(self, x: Tensor, vec: Tensor, src: Tensor, dst: Tensor, envelope: Tensor,
@@ -355,10 +396,20 @@ class EquivariantTransformer(TransformerPotential):
         The gated equivariant output network.
     atom_ref : torch.nn.Embedding
         Learnable per-element energy reference, initialized to zero.
+    recompute : str
+        ``"auto"`` (default): in evaluation mode or without gradients, from
+        :data:`RECOMPUTE_MIN_PAIRS` pairs, the pair sums run in blocks that keep
+        only their inputs for the backward pass and evaluate the block again
+        there (the same values), so no per-pair tensor of the layers is stored;
+        ``"on"``: always, training included; ``"off"``: never. Set with
+        :func:`~xnn.gnn.models.set_recompute_radial`.
     """
 
     fast_path = "xnn.trfnn.fast.et"
     head_modules = ("readout", "energy_scale", "energy_shift", "atom_ref")
+    recompute: str
+    #: recomputes its pair sums on request (see set_recompute_radial)
+    radial_recompute = True
 
     def __init__(self, n_features: int = 128, n_interactions: int = 6, n_rbf: int = 32,
                  cutoff: float = 5.0, num_heads: int = 8, radial_basis: str = "expnorm",
@@ -377,6 +428,7 @@ class EquivariantTransformer(TransformerPotential):
         self.cutoff = float(cutoff)
         if species is not None:
             self.species = [int(z) for z in species]
+        self.recompute = "auto"
         self.n_features = n_features
         self.node_feature_dim = n_features
         self.n_interactions = n_interactions
@@ -399,12 +451,12 @@ class EquivariantTransformer(TransformerPotential):
                                 atomic_energies)
 
     def _pairs(self, edge_index: Tensor, edge_vec: Tensor, n: int
-               ) -> Tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
+               ) -> Tuple[Tensor, Tensor, Tensor, Tensor]:
         """The pairs of the update layers: the edges followed by one self pair per atom.
 
-        Returns ``src``, ``dst``, the cosine cutoff, the radial basis and the unit
-        vectors ``r_ij / |r_ij|`` of every pair; a self pair has zero distance,
-        cutoff one and no direction. The first ``E`` rows are the edges.
+        Returns ``src``, ``dst``, the distances and the unit vectors ``r_ij / |r_ij|``
+        of every pair; a self pair has zero distance (cutoff one) and no direction.
+        The first ``E`` rows are the edges.
         """
         r = torch.linalg.norm(edge_vec, dim=-1)
         # the paper's r_ij = r_j - r_i is the negative of the xnn edge vector
@@ -414,7 +466,7 @@ class EquivariantTransformer(TransformerPotential):
         dst = torch.cat([edge_index[1], loops])
         r = torch.cat([r, r.new_zeros((n,))])
         direction = torch.cat([direction, direction.new_zeros((n, 3))])
-        return src, dst, self.cutoff_fn(r), self.rbf(r), direction
+        return src, dst, r, direction
 
     def _embed(self, atomic_numbers: Tensor, edge_index: Tensor, envelope: Tensor,
                rbf: Tensor) -> Tensor:
@@ -448,14 +500,81 @@ class EquivariantTransformer(TransformerPotential):
             The layer-normed scalars ``x`` of shape ``(N, F)`` and the
             vectors ``v`` of shape ``(N, 3, F)``.
         """
-        src, dst, envelope, rbf, direction = self._pairs(edge_index, edge_vec,
-                                                         atomic_numbers.shape[0])
+        src, dst, r, direction = self._pairs(edge_index, edge_vec, atomic_numbers.shape[0])
+        if not torch.jit.is_scripting() and self._use_blocks(int(src.shape[0])):
+            return self._representation_blocks(atomic_numbers, edge_index, src, dst, r, direction)
+        envelope, rbf = self.cutoff_fn(r), self.rbf(r)
         x = self._embed(atomic_numbers, edge_index, envelope, rbf)
         vec = torch.zeros((x.shape[0], 3, x.shape[1]), dtype=x.dtype, device=x.device)
         for layer in self.layers:
             dx, dvec, _ = layer(x, vec, src, dst, envelope, rbf, direction)
             x = x + dx
             vec = vec + dvec
+        return self.out_norm(x), vec
+
+    @torch.jit.unused
+    def _use_blocks(self, n_pairs: int) -> bool:
+        """Whether :meth:`representation` runs its pair sums in recompute blocks (the reference layers only)."""
+        if self.recompute == "off" or any(layer.fast_active for layer in self.layers):
+            return False
+        if self.recompute == "on":
+            return True
+        return (not self.training or not torch.is_grad_enabled()) and n_pairs >= RECOMPUTE_MIN_PAIRS
+
+    @torch.jit.unused
+    def _representation_blocks(self, atomic_numbers: Tensor, edge_index: Tensor, src: Tensor, dst: Tensor,
+                               r: Tensor, direction: Tensor) -> Tuple[Tensor, Tensor]:
+        """:meth:`representation` with the pair sums in recompute blocks of pairs: each block forms the radial
+        basis, the cutoff and the distance filters of its pairs, and the backward passes keep its inputs only
+        (the module parameters among them, so that their gradients flow)."""
+        n, e, F = int(atomic_numbers.shape[0]), int(edge_index.shape[1]), self.n_features
+        size = PAIR_BLOCK
+        names = [name for name, _ in self.rbf.named_parameters()]
+        basis = [t for _, t in self.rbf.named_parameters()]
+        n_basis = len(basis)
+
+        def radial(r_b: Tensor, params) -> Tuple[Tensor, Tensor]:
+            rbf = torch.func.functional_call(self.rbf, dict(zip(names, params)), (r_b,))
+            return self.cutoff_fn(r_b), rbf
+
+        def sums(fn, n_rows: int, sliced: Tuple[int, ...], *tensors) -> Tensor:
+            """The sum of ``fn`` over the blocks of rows (the inputs at positions ``sliced`` per row)."""
+            out = None
+            for a in range(0, max(n_rows, 1), size):
+                part = recompute(fn, *(t[a:a + size] if i in sliced else t for i, t in enumerate(tensors)))
+                out = part if out is None else out + part
+            return out
+
+        x = self.embedding(atomic_numbers)
+        nbh = self.neighbor_embedding
+        if nbh is not None:
+            types = nbh.embedding(atomic_numbers)
+
+            def neighborhood(types, s, d, r_b, w, b, *params):
+                envelope, rbf = radial(r_b, params)
+                return nbh.neighborhood(types, s, d, envelope, tnf.linear(rbf, w, b), n)
+
+            hood = sums(neighborhood, e, (1, 2, 3), types, edge_index[0], edge_index[1], r[:e],
+                        nbh.distance_proj.weight, nbh.distance_proj.bias, *basis)
+            x = nbh.combine(torch.cat([x, hood], dim=-1))
+        vec = torch.zeros((n, 3, F), dtype=x.dtype, device=x.device)
+        for layer in self.layers:
+            q, k, v, vec_dot, vec3 = layer.project(x, vec)
+            filters = [t for m in (layer.dk_proj, layer.dv_proj) if m is not None for t in (m.weight, m.bias)]
+
+            def messages(q, k, v, vec, s, d, r_b, direction, *params, layer=layer):
+                envelope, rbf = radial(r_b, params[len(params) - n_basis:])
+                it = iter(params)
+                dk = layer.act(tnf.linear(rbf, next(it), next(it))) if layer.dk_proj is not None else None
+                dv = layer.act(tnf.linear(rbf, next(it), next(it))) if layer.dv_proj is not None else None
+                dx, dvec, _ = layer.messages(q, k, v, vec, s, d, envelope, dk, dv, direction)
+                return torch.cat([dx, dvec.reshape(n, 3 * F)], dim=-1)
+
+            rows = sums(messages, int(src.shape[0]), (4, 5, 6, 7), q, k, v, vec, src, dst, r, direction, *filters,
+                        *basis)
+            dx_out, dvec_out = layer.update(rows[:, :F], rows[:, F:].reshape(n, 3, F), vec_dot, vec3)
+            x = x + dx_out
+            vec = vec + dvec_out
         return self.out_norm(x), vec
 
     @torch.jit.ignore
@@ -474,8 +593,9 @@ class EquivariantTransformer(TransformerPotential):
             One ``(E, num_heads)`` tensor per layer.
         """
         e = data.edge_index.shape[1]
-        src, dst, envelope, rbf, direction = self._pairs(data.edge_index, data.edge_vectors(),
-                                                         data.atomic_numbers.shape[0])
+        src, dst, r, direction = self._pairs(data.edge_index, data.edge_vectors(),
+                                             data.atomic_numbers.shape[0])
+        envelope, rbf = self.cutoff_fn(r), self.rbf(r)
         x = self._embed(data.atomic_numbers, data.edge_index, envelope, rbf)
         vec = torch.zeros((x.shape[0], 3, x.shape[1]), dtype=x.dtype, device=x.device)
         weights = []

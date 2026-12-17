@@ -845,8 +845,9 @@ class _EdgeScalars(nn.Module):
 
     def forward(self, edge_rbf: Tensor, atomic_numbers: Tensor, src: Tensor, dst: Tensor) -> Tensor:
         if self.source_embedding is not None and self.target_embedding is not None:
-            return torch.cat([edge_rbf, self.source_embedding(atomic_numbers[src]),
-                              self.target_embedding(atomic_numbers[dst])], dim=1)
+            # rows gathered with index_select: the second derivative of an embedding lookup fails without edges
+            return torch.cat([edge_rbf, self.source_embedding.weight.index_select(0, atomic_numbers[src]),
+                              self.target_embedding.weight.index_select(0, atomic_numbers[dst])], dim=1)
         return edge_rbf
 
 

@@ -2,6 +2,8 @@
 CGCNN (plain PyTorch) and the E(3)-equivariant NequIP / MACE / Allegro / CACE / AIMNet2 (e3nn)."""
 import warnings
 
+from xnn.common.models.recompute import set_recompute_radial
+
 from .cgcnn import CGCNN
 from .cgcnn_foundation import FOUNDATION_MODELS as CGCNN_FOUNDATION_MODELS
 from .cormorant import Cormorant
@@ -19,7 +21,8 @@ from .tensornet_foundation import FOUNDATION_MODELS as TENSORNET_FOUNDATION_MODE
 
 __all__ = ["SchNet", "DimeNet", "DimeNetPP", "directed_triplets", "GemNet", "PaiNN", "NewtonNet", "Cormorant",
            "GatedEquivariantBlock", "TensorNet", "TENSORNET_FOUNDATION_MODELS", "QET",
-           "QET_FOUNDATION_MODELS", "MEGNet", "MEGNET_FOUNDATION_MODELS", "CGCNN", "CGCNN_FOUNDATION_MODELS"]
+           "QET_FOUNDATION_MODELS", "MEGNet", "MEGNET_FOUNDATION_MODELS", "CGCNN", "CGCNN_FOUNDATION_MODELS",
+           "set_recompute_radial"]
 
 # the equivariant models need e3nn; without it SchNet, DimeNet, GemNet, PaiNN, NewtonNet, Cormorant, MEGNet,
 # CGCNN, TensorNet and QET alone are registered. Catch Exception, not just ImportError: e3nn does real work at
@@ -33,7 +36,7 @@ try:
     from .aimnet2_foundation import from_aimnet_artifact
     from .allegro import Allegro
     from .base import EquivariantGNN, GNNPotential
-    from .blocks import RadialNet, set_recompute_radial
+    from .blocks import RadialNet
     from .cace import CACE
     from .mace import MACE, set_message_blocks
     from .mace_foundation import FOUNDATION_MODELS, from_mace_torch
@@ -41,7 +44,7 @@ try:
     __all__ += ["EquivariantGNN", "GNNPotential", "NequIP", "MACE", "Allegro",
                 "CACE", "AIMNet2", "FOUNDATION_MODELS", "AIMNET2_FOUNDATION_MODELS",
                 "from_mace_torch", "from_aimnet_artifact", "exact_float64_constants",
-                "RadialNet", "set_recompute_radial", "set_message_blocks"]
+                "RadialNet", "set_message_blocks"]
     HAS_EQUIVARIANT = True
 except Exception as _error:  # noqa: BLE001 - optional dependency, degrade quietly
     warnings.warn(

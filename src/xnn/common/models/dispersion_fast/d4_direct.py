@@ -5,12 +5,16 @@ every tensor operation of the evaluation. Here the derivatives are written out, 
 two coordination numbers with their slope per edge, the EEQ charges of each molecule from the dense
 linear system and, for the gradient, its adjoint solve, the dynamic polarizabilities with their
 derivatives in the coordination number and the charge, the two-body energies with their slope in
-the distance and in the polarizabilities, and the three-body term from the compiled tiles of
-:mod:`~xnn.common.models.dispersion_fast.atm_cpu` with their gradient (C6 of the neutral atoms).
+the distance and in the polarizabilities, and the three-body term from the lane kernels of
+:mod:`~xnn.common.models.dispersion_fast.atm_lanes` (for more atoms than their buffers hold, on the
+C6 factor rows; where no CPU kernels build, the compiled tiles of
+:mod:`~xnn.common.models.dispersion_fast.atm_cpu`) with its gradient (C6 of the neutral atoms).
 For a cell the EEQ matrix is the reference's Ewald sum; its derivative in the positions and the
 cell, contracted with the adjoint and the charges, is the one autograd pass left, over that matrix
-alone (the tail correction likewise over its own formula). Evaluation only: the outputs carry no
-autograd graph.
+alone (the tail correction likewise over its own formula). In the large EEQ regime that pass covers
+the reciprocal sum only: the real-space sum's derivative is radial and joins the other per-edge
+slopes. The edges run in blocks, so per-edge intermediates exist for one block at a time.
+Evaluation only: the outputs carry no autograd graph.
 
 Molecules up to ``DENSE_ATOMS`` atoms in the dense EEQ regime take the dense path (:func:`d4_dense`):
 one EEQ system for the batch, the pairs ``i < j`` and the triangles of atoms, in one compiled call.
@@ -24,6 +28,9 @@ from typing import Callable, Dict, NamedTuple, Optional, Tuple
 import torch
 from torch import Tensor
 
+from ..dispersion import PAIR_BLOCK
+from ..eeq import EEQSystem, _real_kernel, ewald_alpha, real_kernel_slope, reciprocal_vectors
+from . import dense_lanes_apply, lanes_apply
 from .atm_cpu import Plan, _switch_slope, three_body_direct
 from .cpu import MAX_DENSE_ATOMS
 from .d3_direct import (
@@ -35,6 +42,7 @@ from .d3_direct import (
     _triangles,
     _triples,
     _upper,
+    edge_vector_rows,
     molecules,
     prepared,
 )
@@ -119,13 +127,13 @@ def _alpha_of(refcn: Tensor, ngw: Tensor, nref: Tensor, zeff: Tensor, hardness: 
             torch.einsum("nr,krn->nk", dw * z0, refalpha))
 
 
-def _large_charges(term, z: Tensor, pos: Tensor, vec: Tensor, in_eeq: Tensor, edge_index: Tensor, batch: Tensor,
-                   members: Tensor, g: int, cell, x: Tensor, total: Tensor, q: Tensor):
+def _large_charges(term, z: Tensor, pos: Tensor, eeq_rows: Optional[Tensor], eeq_kernel: Tensor,
+                   edge_index: Tensor, batch: Tensor, members: Tensor, g: int, cell, x: Tensor, total: Tensor,
+                   q: Tensor):
     """Charges of one structure in the large EEQ regime (the reference's matrix-free system and its two refinement
-    rounds), written into ``q``; returns the system, the structure's EEQ-range edges (global rows and local
-    numbering) and its charges."""
+    rounds), written into ``q``; ``eeq_rows`` are the edges within ``cutoff_eeq`` (``None``: every edge) and
+    ``eeq_kernel`` their real-space kernel values. Returns the system and the structure's charges."""
     from ..d4 import _MIN_CUTOFF_EEQ_AU
-    from ..eeq import EEQSystem, ewald_alpha, reciprocal_vectors
     b = term.bohr
     zm, pm = z[members], pos[members]
     rad = term.eeq_rad[zm]
@@ -136,17 +144,21 @@ def _large_charges(term, z: Tensor, pos: Tensor, vec: Tensor, in_eeq: Tensor, ed
                 f"the large EEQ regime needs cutoff_eeq >= {_MIN_CUTOFF_EEQ_AU:.0f} bohr "
                 f"({_MIN_CUTOFF_EEQ_AU * b:.1f} A) of neighbor list, got "
                 f"{term.cutoff_eeq:.2f} A; raise cutoff_eeq or use regime='dense'")
-        local = torch.full((z.shape[0],), -1, dtype=torch.long, device=z.device)
-        local[members] = torch.arange(members.shape[0], device=z.device)
-        sel = torch.nonzero(in_eeq & (batch[edge_index[1]] == g)).squeeze(1)
-        local_edges = local[edge_index[:, sel]]
+        if eeq_rows is None and members.shape[0] == z.shape[0]:
+            # every edge of the only structure: the graph's own edge list
+            local_edges, kernel = edge_index, eeq_kernel
+        else:
+            local = torch.full((z.shape[0],), -1, dtype=torch.long, device=z.device)
+            local[members] = torch.arange(members.shape[0], device=z.device)
+            rows = eeq_rows if eeq_rows is not None else torch.arange(edge_index.shape[1], device=z.device)
+            mine = batch[edge_index[1, rows]] == g
+            local_edges, kernel = local[edge_index[:, rows[mine]]], eeq_kernel[mine]
         alpha = ewald_alpha(term.cutoff_eeq / b)
         grid, gvec, gfac = reciprocal_vectors(cell, alpha)
         diag = diag - 2.0 * alpha / math.sqrt(math.pi)
-        system = EEQSystem(diag, rad, pm, local_edges, vec[sel], alpha, gvec, gfac, grid, solver=term.eeq_solver,
-                           keep_dtype=term.pure_float32)
+        system = EEQSystem(diag, rad, pm, local_edges, None, alpha, gvec, gfac, grid, solver=term.eeq_solver,
+                           keep_dtype=term.pure_float32, kernel=kernel)
     else:
-        sel, local_edges = None, None
         system = EEQSystem(diag, rad, pm, solver=term.eeq_solver, keep_dtype=term.pure_float32)
     xm = x[members]
     q0, mu0 = system.solve_augmented(xm, total, "charges")
@@ -154,7 +166,7 @@ def _large_charges(term, z: Tensor, pos: Tensor, vec: Tensor, in_eeq: Tensor, ed
     q1, mu1 = q0 + dq, mu0 + dmu
     corr, _ = system.solve_augmented(xm - system.matvec(q1) - mu1, total - q1.sum(), "residual")
     q[members] = q1 + corr
-    return system, sel, local_edges, q1 + corr
+    return system, q1 + corr
 
 
 @torch.no_grad()
@@ -171,40 +183,90 @@ def d4_direct(term, data):
     n = z.shape[0]
     src, dst = data.edge_index[0], data.edge_index[1]
     pos = data.pos.detach().to(dt) / b
-    vec = data.edge_vectors().detach().to(dt) / b
-    r = torch.linalg.norm(vec, dim=-1)
-    zi, zj = z[dst], z[src]
+    n_edges = int(data.edge_index.shape[1])
+    # the edges in blocks: per-edge intermediates (the vectors included) for one block at a time; kept per edge are
+    # the two count slopes and the pair coefficient, whose gradients are radial, and the derivatives are scattered
+    # into the forces and stress per block
+    blocks = [(e0, min(e0 + PAIR_BLOCK, n_edges)) for e0 in range(0, n_edges, PAIR_BLOCK)]
+    rows_vectors = edge_vector_rows(data, dt)
+
+    def vectors(rows) -> Tensor:
+        """The edge vectors ``rows`` (a slice or indices; bohr)."""
+        return rows_vectors(rows) / b
+
+    def edges(e0: int, e1: int):
+        """The block's vectors and lengths (bohr), centers, neighbors and their atomic numbers."""
+        vec = vectors(slice(e0, e1))
+        d, s = dst[e0:e1], src[e0:e1]
+        return vec, torch.linalg.norm(vec, dim=-1), d, s, z[d], z[s]
+
+    gedge = pos.new_zeros((n, 3))
+    sedge = pos.new_zeros((data.num_graphs, 3, 3))
+
+    def scatter(vec: Tensor, d: Tensor, s: Tensor, grad: Tensor) -> None:
+        """Add the energy gradient in the edge vectors ``vec`` (bohr; hartree / bohr) to the position and strain
+        derivatives."""
+        gedge.index_add_(0, d, grad).index_add_(0, s, -grad)
+        if data.num_graphs == 1:
+            sedge[0] += vec.t() @ grad
+        else:
+            sedge.index_add_(0, batch[d], vec[:, :, None] * grad[:, None, :])
+
+    # the regime of every structure, for the EEQ-range edges the large regime needs
+    cells = data.cell.detach().to(dt) / b if data.cell is not None else None
+    structures = []
+    for g in range(data.num_graphs):
+        members = torch.nonzero(batch == g).squeeze(1)
+        periodic = (cells is not None and data.pbc is not None and bool(data.pbc[g].any())
+                    and bool(cells[g].abs().sum() > 1e-8))
+        structures.append((g, members, periodic, term.select_regime(int(members.shape[0]), periodic)))
+    large_cells = any(regime == "large" and periodic for _, _, periodic, regime in structures)
+    # the real-space EEQ kernel of a large-regime cell: its values on the edges within cutoff_eeq (all edges with
+    # the default cutoffs), its slope recomputed in the last pass
+    eeq_alpha = ewald_alpha(term.cutoff_eeq / b) if large_cells else 0.0
+    eeq_cut = term.cutoff_eeq / b
+    rad = term.eeq_rad[z]
     # coordination numbers: D4's (electronegativity-weighted) and the EEQ's (softly capped), slopes per edge
-    rc = term.rcov[zi] + term.rcov[zj]
-    u = -term.kcn * (r - rc) / rc
-    count = 0.5 * (1.0 + torch.erf(u))
-    dcount = -term.kcn / (rc * math.sqrt(math.pi)) * torch.exp(-u * u)
-    en = term.k4 * torch.exp(-((term.en[zi] - term.en[zj]).abs() + term.k5) ** 2 / term.k6)
-    in_cn = r <= term.cutoff_cn / b
-    in_eeq = r <= term.cutoff_eeq_cn / b
-    zero = torch.zeros_like(r)
-    cn = r.new_zeros(n).index_add(0, dst, torch.where(in_cn, en * count, zero))
-    raw = r.new_zeros(n).index_add(0, dst, torch.where(in_eeq, count, zero))
+    cn, raw = pos.new_zeros(n), pos.new_zeros(n)
+    slope_cn, slope_eeq = pos.new_empty(n_edges), pos.new_empty(n_edges)
+    eeq_rows, eeq_kernel = [dst.new_zeros(0)], [pos.new_zeros(0)]
+    for e0, e1 in blocks:
+        _, r, d, sj, zi, zj = edges(e0, e1)
+        rc = term.rcov[zi] + term.rcov[zj]
+        u = -term.kcn * (r - rc) / rc
+        count = 0.5 * (1.0 + torch.erf(u))
+        dcount = -term.kcn / (rc * math.sqrt(math.pi)) * torch.exp(-u * u)
+        en = term.k4 * torch.exp(-((term.en[zi] - term.en[zj]).abs() + term.k5) ** 2 / term.k6)
+        in_cn = r <= term.cutoff_cn / b
+        in_eeq = r <= term.cutoff_eeq_cn / b
+        zero = torch.zeros_like(r)
+        cn.index_add_(0, d, torch.where(in_cn, en * count, zero))
+        raw.index_add_(0, d, torch.where(in_eeq, count, zero))
+        slope_cn[e0:e1] = torch.where(in_cn, en * dcount, zero) / r
+        slope_eeq[e0:e1] = torch.where(in_eeq, dcount, zero) / r
+        if large_cells:
+            rows = torch.nonzero(r <= eeq_cut).squeeze(1)
+            gamma = torch.rsqrt(rad[sj[rows]] ** 2 + rad[d[rows]] ** 2)
+            eeq_kernel.append(_real_kernel(r[rows], gamma, eeq_alpha))
+            eeq_rows.append(rows + e0)
+    eeq_rows, eeq_kernel = torch.cat(eeq_rows), torch.cat(eeq_kernel)
+    if eeq_rows.shape[0] == n_edges:
+        eeq_rows = None
     ex = torch.exp(term.eeq_cn_max - raw)
     cn_eeq = math.log(1.0 + math.exp(term.eeq_cn_max)) - torch.log(1.0 + ex)
     dcap = ex / (1.0 + ex)
     # EEQ charges of every structure, in the reference's regime: dense (the factors kept for the adjoint solve; a
     # cell's Ewald matrix with its autograd graph in the positions and the cell) or large (the matrix-free system)
     charge = getattr(data, "total_charge", None)
-    qtot = charge.detach().to(dt) if charge is not None else r.new_zeros(data.num_graphs)
+    qtot = charge.detach().to(dt) if charge is not None else pos.new_zeros(data.num_graphs)
     x = -term.eeq_chi[z] + term.eeq_kcnchi[z] * cn_eeq / torch.sqrt(cn_eeq + term.eeq_cn_reg)
     q = torch.empty_like(cn)
-    cells = data.cell.detach().to(dt) / b if data.cell is not None else None
-    in_eeq_all = r <= term.cutoff_eeq / b
     systems = []
-    for g in range(data.num_graphs):
-        members = torch.nonzero(batch == g).squeeze(1)
+    for g, members, periodic, regime in structures:
         m = members.shape[0]
-        periodic = (cells is not None and data.pbc is not None and bool(data.pbc[g].any())
-                    and bool(cells[g].abs().sum() > 1e-8))
-        if term.select_regime(m, periodic) == "large":
+        if regime == "large":
             systems.append((g, members, periodic, "large",
-                            _large_charges(term, z, pos, vec, in_eeq_all, data.edge_index, batch, members, g,
+                            _large_charges(term, z, pos, eeq_rows, eeq_kernel, data.edge_index, batch, members, g,
                                            cells[g] if periodic else None, x, qtot[g], q)))
             continue
         if periodic:
@@ -230,32 +292,47 @@ def d4_direct(term, data):
     # the pair C6 and the polarizability slopes as (N, N) products, read per edge (no per-edge 23-vectors), up to
     # the size of the three-body term's dense C6
     dense = n <= MAX_DENSE_ATOMS
-    c6 = (k6 * (alpha * cp) @ alpha.t())[dst, src] if dense else k6 * (alpha[dst] * alpha[src] * cp).sum(-1)
-    rr = 3.0 * term.r4r2[zi] * term.r4r2[zj]
-    r0 = term.a1 * torch.sqrt(rr) + term.a2
-    r2 = r * r
-    r6, r8 = r2 * r2 * r2, r2 * r2 * r2 * r2
-    q6 = r0 ** 6
-    t6, t8 = 1.0 / (r6 + q6), 1.0 / (r8 + q6 * r0 * r0)
-    gp = term.s6 * t6 + term.s8 * rr * t8
-    dgp = term.s6 * (-6.0 * r6 / r * t6 * t6) + term.s8 * rr * (-8.0 * r8 / r * t8 * t8)
-    in_pair = r <= term.cutoff_pair / b
+    c6m2 = k6 * (alpha * cp) @ alpha.t() if dense else None
+    weights = pos.new_zeros((n, n)) if dense else None
+    galpha = None if dense else pos.new_zeros((n, alpha.shape[1]))
+    e2 = pos.new_zeros(n)
+    coef = pos.new_empty(n_edges)
     width = term.switch_width_pair / b
-    if width > 0.0:
-        s, ds = _switch_slope(r, term.cutoff_pair / b, width)
-    else:
-        s, ds = torch.ones_like(r), torch.zeros_like(r)
-    s, ds = torch.where(in_pair, s, zero), torch.where(in_pair, ds, zero)
-    e2 = r.new_zeros(n).index_add(0, dst, -0.5 * c6 * s * gp)
-    grad = (-0.5 * c6 * (ds * gp + s * dgp) / r)[:, None] * vec
-    # in alpha of the center: this edge's energy and its reverse's (both directions are edges)
+    cutoff = term.cutoff_triple / b
+    triple_rows = [dst.new_zeros(0)]
+    for e0, e1 in blocks:
+        _, r, d, sj, zi, zj = edges(e0, e1)
+        c6 = c6m2[d, sj] if dense else k6 * (alpha[d] * alpha[sj] * cp).sum(-1)
+        rr = 3.0 * term.r4r2[zi] * term.r4r2[zj]
+        r0 = term.a1 * torch.sqrt(rr) + term.a2
+        r2 = r * r
+        r6, r8 = r2 * r2 * r2, r2 * r2 * r2 * r2
+        q6 = r0 ** 6
+        t6, t8 = 1.0 / (r6 + q6), 1.0 / (r8 + q6 * r0 * r0)
+        gp = term.s6 * t6 + term.s8 * rr * t8
+        dgp = term.s6 * (-6.0 * r6 / r * t6 * t6) + term.s8 * rr * (-8.0 * r8 / r * t8 * t8)
+        in_pair = r <= term.cutoff_pair / b
+        if width > 0.0:
+            sw, ds = _switch_slope(r, term.cutoff_pair / b, width)
+        else:
+            sw, ds = torch.ones_like(r), torch.zeros_like(r)
+        zero = torch.zeros_like(r)
+        sw, ds = torch.where(in_pair, sw, zero), torch.where(in_pair, ds, zero)
+        e2.index_add_(0, d, -0.5 * c6 * sw * gp)
+        coef[e0:e1] = -0.5 * c6 * (ds * gp + sw * dgp) / r
+        # in alpha of the center: this edge's energy and its reverse's (both directions are edges)
+        if dense:
+            weights.index_put_((d, sj), -sw * gp * k6, accumulate=True)
+        else:
+            galpha.index_add_(0, d, (-sw * gp * k6)[:, None] * cp * alpha[sj])
+        if neutral:
+            triple_rows.append(torch.nonzero(r <= cutoff).squeeze(1) + e0)
     if dense:
-        galpha = (r.new_zeros((n, n)).index_put_((dst, src), -s * gp * k6, accumulate=True) @ alpha) * cp
-    else:
-        galpha = r.new_zeros((n, alpha.shape[1])).index_add(0, dst, (-s * gp * k6)[:, None] * cp * alpha[src])
+        galpha = (weights @ alpha) * cp
+        del weights, c6m2
     # tail correction of the cells (reference formula), its derivative in alpha and the cell
     e_tail = torch.zeros_like(cn)
-    gcell = r.new_zeros((data.num_graphs, 3, 3))
+    gcell = pos.new_zeros((data.num_graphs, 3, 3))
     if term.tail_correction:
         for g, members, periodic, _, _ in systems:
             if not periodic:
@@ -272,25 +349,47 @@ def d4_direct(term, data):
     gq = (galpha * daq).sum(-1)
     e3 = torch.zeros_like(e2)
     if neutral:
-        an = alpha0 * cp
-        c6m = k6 * (an @ alpha0.t())
-        dc6m = k6 * ((dalpha0 * cp) @ alpha0.t())
-        cutoff = term.cutoff_triple / b
-        sel = torch.nonzero(r <= cutoff).squeeze(1)
-        plan = Plan(data.edge_index[:, sel], n, tile=DIRECT_TILE if molecules(data) else CELL_TILE)
-        rows = sel[plan.order]
-        e3, g3, dcn3 = three_body_direct(z, plan, vec[rows].contiguous(), r[rows].contiguous(), c6m, dc6m,
-                                         dc6m.t().contiguous(), term.pair_radius_table(), float(term.s9),
-                                         term.alp / 3.0, cutoff, term.switch_width_triple / b, n)
-        grad.index_add_(0, rows, g3)
-        gcn = gcn + dcn3
+        # C6 of the neutral atoms: fa fb^T with fa = k6 alpha0 cp, fb = alpha0 (the (N, N) matrix up to
+        # MAX_DENSE_ATOMS atoms for the dense lanes and the tiles)
+        fa = k6 * alpha0 * cp
+        sel = torch.cat(triple_rows)
+        lanes_on_factors = not (dense and dense_lanes_apply(n)) and lanes_apply(n)
+        if not lanes_on_factors:
+            c6m = fa @ alpha0.t()
+            dc6m = k6 * ((dalpha0 * cp) @ alpha0.t())
+        if lanes_on_factors:
+            from .atm_lanes import direct_factors
+            vec = vectors(sel)
+            e3, g3, g_fa, g_fb = direct_factors(z, data.edge_index[:, sel], vec, fa, alpha0, term.pair_radius_table(),
+                                                float(term.s9), term.alp / 3.0, cutoff, term.switch_width_triple / b,
+                                                n)
+            scatter(vec, dst[sel], src[sel], g3)
+            gcn = gcn + (g_fa * dalpha0 * cp).sum(1) * k6 + (g_fb * dalpha0).sum(1)
+        elif dense_lanes_apply(n):
+            from .atm_lanes import direct
+            vec = vectors(sel)
+            e3, g3, g6 = direct(z, data.edge_index[:, sel], vec, c6m, term.pair_radius_table(),
+                                float(term.s9), term.alp / 3.0, cutoff, term.switch_width_triple / b, n)
+            scatter(vec, dst[sel], src[sel], g3)
+            gcn = gcn + (g6 * dc6m).sum(1) + (g6 * dc6m.t()).sum(0)
+        else:
+            plan = Plan(data.edge_index[:, sel], n, tile=DIRECT_TILE if molecules(data) else CELL_TILE)
+            rows = sel[plan.order]
+            vec = vectors(rows).contiguous()
+            e3, g3, dcn3 = three_body_direct(z, plan, vec, torch.linalg.norm(vec, dim=-1).contiguous(), c6m, dc6m,
+                                             dc6m.t().contiguous(), term.pair_radius_table(), float(term.s9),
+                                             term.alp / 3.0, cutoff, term.switch_width_triple / b, n)
+            scatter(vec, dst[rows], src[rows], g3)
+            gcn = gcn + dcn3
+        del vec
     # the charges: adjoint solve, then the Coulomb matrix and the EEQ coordination numbers
     gpos = pos.new_zeros((n, 3))
     graw = torch.zeros_like(cn)
+    lam_cells = torch.zeros_like(cn)          # the adjoint of the large-regime cells, for their real-space edges
     for g, members, periodic, kind, payload in systems:
         m = members.shape[0]
         if kind == "large":
-            system, sel, local_edges, q_g = payload
+            system, q_g = payload
             with torch.no_grad():
                 lam, _ = system.solve_augmented(gq[members], gq.new_zeros(()), "adjoint")
         else:
@@ -300,20 +399,25 @@ def d4_direct(term, data):
         c = cn_eeq[members]
         sc = torch.sqrt(c + term.eeq_cn_reg)
         graw[members] = lam * term.eeq_kcnchi[z[members]] * (1.0 / sc - c / (2.0 * sc ** 3)) * dcap[members]
-        if kind == "large":
-            # dE = -lambda^T dA q over the operator's differentiable application (positions; for a cell also its
-            # EEQ-range edge vectors and the lattice)
+        if kind == "large" and periodic:
+            # dE = -lambda^T dA q: the reciprocal part in the positions and the lattice here, the real-space part
+            # radially in the edges of the last pass
             with torch.enable_grad():
                 p_leaf = pos[members].clone().requires_grad_(True)
-                v_leaf = vec[sel].clone().requires_grad_(True) if periodic else None
-                c_leaf = cells[g].clone().requires_grad_(True) if periodic else None
-                applied = system.apply_differentiable(p_leaf, v_leaf, system.rad, system.diag, q_g, c_leaf)
-                leaves_l = (p_leaf,) + ((v_leaf, c_leaf) if periodic else ())
-                grads = torch.autograd.grad(-(lam * applied).sum(), leaves_l)
-            gpos.index_add_(0, members, grads[0])
-            if periodic:
-                grad.index_add_(0, sel, grads[1])
-                gcell[g] += grads[2]
+                c_leaf = cells[g].clone().requires_grad_(True)
+                applied = system.apply_reciprocal_differentiable(p_leaf, q_g, c_leaf)
+                gp_rec, gc_rec = torch.autograd.grad(-(lam * applied).sum(), (p_leaf, c_leaf))
+            gpos.index_add_(0, members, gp_rec)
+            gcell[g] += gc_rec
+            lam_cells[members] = lam
+            continue
+        if kind == "large":
+            # dE = -lambda^T dA q over the operator's differentiable application in the positions
+            with torch.enable_grad():
+                p_leaf = pos[members].clone().requires_grad_(True)
+                applied = system.apply_differentiable(p_leaf, None, system.rad, system.diag, q_g)
+                gp_mol, = torch.autograd.grad(-(lam * applied).sum(), (p_leaf,))
+            gpos.index_add_(0, members, gp_mol)
             continue
         if leaves is not None:
             # dE = -lambda^T dA q: the Ewald matrix's derivative in the positions and the cell
@@ -333,19 +437,24 @@ def d4_direct(term, data):
         da = torch.where(off, (2.0 * gam / math.sqrt(math.pi) * torch.exp(-gam * gam * rs * rs)
                                - torch.erf(gam * rs) / rs) / rs, torch.zeros_like(rs))
         qm = q[members]
-        coef = -(lam[:, None] * qm[None, :]) * da / rs                      # dE / dr_ij / r_ij, both orders
-        gpos.index_add_(0, members, -(coef[:, :, None] * dvec).sum(1) + (coef[:, :, None] * dvec).sum(0))
+        coef_m = -(lam[:, None] * qm[None, :]) * da / rs                    # dE / dr_ij / r_ij, both orders
+        gpos.index_add_(0, members, -(coef_m[:, :, None] * dvec).sum(1) + (coef_m[:, :, None] * dvec).sum(0))
+    # the coordination-number chain, the pair term and the real-space EEQ term into the edges
+    for e0, e1 in blocks:
+        vec = vectors(slice(e0, e1))
+        d, sj = dst[e0:e1], src[e0:e1]
+        c = coef[e0:e1] + gcn[d] * slope_cn[e0:e1] + graw[d] * slope_eeq[e0:e1]
+        if large_cells:
+            r = torch.linalg.norm(vec, dim=-1)
+            _, dk = real_kernel_slope(r, torch.rsqrt(rad[sj] ** 2 + rad[d] ** 2), eeq_alpha)
+            c = c + torch.where(r <= eeq_cut, -lam_cells[d] * q[sj] * dk / r, torch.zeros_like(r))
+        scatter(vec, d, sj, c[:, None] * vec)
     # strain derivative (pos and cell scale with the strain): the EEQ and tail parts in the positions and cells,
     # then the edges'
-    strain = (r.new_zeros((data.num_graphs, 3, 3)).index_add(0, batch, pos[:, :, None] * gpos[:, None, :])
-              + (cells.transpose(1, 2) @ gcell if cells is not None else 0.0))
-    # the coordination-number chain into the edges, then the forces (eV / A)
-    gr = torch.where(in_cn, gcn[dst] * en, zero) + torch.where(in_eeq, graw[dst], zero)
-    grad = grad + (gr * dcount / r)[:, None] * vec
-    gpos = gpos.index_add(0, dst, grad).index_add(0, src, -grad)
-    strain = strain.index_add(0, batch[dst], vec[:, :, None] * grad[:, None, :])
+    strain = (pos.new_zeros((data.num_graphs, 3, 3)).index_add(0, batch, pos[:, :, None] * gpos[:, None, :])
+              + (cells.transpose(1, 2) @ gcell if cells is not None else 0.0) + sedge)
     strain = 0.5 * (strain + strain.transpose(1, 2)) * hartree
-    forces = -gpos * (hartree / b)
+    forces = -(gpos + gedge) * (hartree / b)
     node = (e2 + e3 + e_tail) * hartree
     energies = node.new_zeros((data.num_graphs, 4)).index_add(
         0, batch, torch.stack([node, e2 * hartree, e3 * hartree, e_tail * hartree], dim=1))

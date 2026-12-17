@@ -292,6 +292,75 @@ def test_trainable_parameters_and_gradients():
     assert model.term.rs6.grad is None or float(model.term.rs6.grad) == 0.0  # unused by BJ
 
 
+@pytest.mark.parametrize("trainable", [False, True])
+def test_pair_blocks_match_the_plain_pass_in_training_mode(trainable, monkeypatch):
+    """Coordination numbers and two-body term in recompute blocks of edges equal the plain pass: energies,
+    forces, stress and the force-loss gradients (fixed damping forms the edge vectors in the blocks; trained
+    damping keeps the two-body term in one pass)."""
+    from xnn.common.models import d3 as d3_module
+    from xnn.common.models import dispersion as dispersion_module
+    from xnn.common.models import recompute as recompute_module
+    pos, z = _cluster(16, seed=4, box=7.0)
+    calls, lengths = [], []
+    original, original_lengths = recompute_module.recompute, d3_module.geometry_lengths
+    monkeypatch.setattr(recompute_module, "recompute", lambda *a, **k: calls.append(1) or original(*a, **k))
+    monkeypatch.setattr(d3_module, "geometry_lengths", lambda *a: lengths.append(1) or original_lengths(*a))
+    monkeypatch.setattr(dispersion_module, "PAIR_BLOCK", 211)
+    monkeypatch.setattr(d3_module, "PAIR_BLOCKS_FROM", 211)
+    monkeypatch.setattr(d3_module, "GEOMETRY_BLOCKS_FROM", 211)
+    res = {}
+    for blocks in (False, True):
+        model = D3Dispersion(trainable=trainable, recompute_pairs=blocks, **FAST).set_use_fast(False)
+        g = _graph(pos, z, model.cutoff, cell=np.eye(3) * 7.0)
+        out = ForceStressOutput(model, compute_stress=True)(g)
+        res[blocks] = [out[k].detach() for k in ("energy", "forces", "stress")]
+        g = _graph(pos, z, model.cutoff, cell=np.eye(3) * 7.0)
+        out = ForceStressOutput(model).train()(g)
+        out["forces"].square().sum().backward()
+        res[blocks].append(g.pos.grad)
+        if trainable:
+            res[blocks].append(model.term.s8.grad)
+    n_blocks = -(-g.edge_index.shape[1] // 211)
+    assert len(calls) == 2 * n_blocks * (1 if trainable else 2)
+    assert len(lengths) == (0 if trainable else 2)
+    for a, b in zip(res[False], res[True]):
+        assert torch.allclose(a, b, rtol=1e-11, atol=1e-13)
+
+
+@pytest.mark.parametrize("system", ["cells", "molecule"])
+def test_blocks_from_the_geometry_match_the_edge_vectors(system, monkeypatch):
+    """Recompute blocks that form their edge vectors from positions, cells and image shifts (and the three-body
+    edges formed as a subset) equal the plain pass on a batch of two different cells and on a molecule: energies,
+    forces, stress and force-loss gradients."""
+    from xnn.common.models import d3 as d3_module
+    from xnn.common.models import dispersion as dispersion_module
+    monkeypatch.setattr(dispersion_module, "PAIR_BLOCK", 97)
+    monkeypatch.setattr(d3_module, "PAIR_BLOCKS_FROM", 97)
+    monkeypatch.setattr(d3_module, "GEOMETRY_BLOCKS_FROM", 97)
+
+    def batch(cutoff):
+        if system == "molecule":
+            pos, z = _cluster(14, seed=2, box=6.0)
+            return _graph(pos, z, cutoff)
+        (p1, z1), (p2, z2) = _cluster(8, seed=5, box=5.5), _cluster(10, seed=6, box=6.5)
+        return collate([_graph(p1, z1, cutoff, cell=np.eye(3) * 5.5),
+                        _graph(p2, z2, cutoff, cell=np.diag([6.5, 6.0, 7.0]))])
+
+    res = {}
+    for blocks in (False, True):
+        model = D3Dispersion(recompute_pairs=blocks, s9=1.0, **FAST).set_use_fast(False)
+        g = batch(model.cutoff)
+        assert (dispersion_module.graph_geometry(model.term, g) is not None) == blocks
+        out = ForceStressOutput(model, compute_stress=system == "cells")(g)
+        res[blocks] = [out[k].detach() for k in ("energy", "forces") + (("stress",) if system == "cells" else ())]
+        g = batch(model.cutoff)
+        out = ForceStressOutput(model).train()(g)
+        out["forces"].square().sum().backward()
+        res[blocks].append(g.pos.grad)
+    for a, b in zip(res[False], res[True]):
+        assert torch.allclose(a, b, rtol=1e-11, atol=1e-13)
+
+
 def test_rejects_unsupported_elements():
     with pytest.raises(ValueError, match="1..103"):
         D3Dispersion()(_graph(np.array([[0.0, 0, 0], [2.0, 0, 0]]), [104, 1], 5.0))
@@ -402,7 +471,9 @@ def test_wraps_every_model(name):
     assert abs(float(out["energy"]) - float(out["energy_sr"]) - float(out["energy_disp"])) < 1e-12
     assert abs(float(out["node_energy"].sum()) - float(out["energy"])) < 1e-10
     assert torch.isfinite(out["forces"]).all() and out["stress"].shape == (1, 3, 3)
-    assert out["coordination_numbers"].shape == (10,) and out["c6_matrix"].shape == (10, 10)
+    # the fast paths leave the dense C6 output empty
+    assert out["coordination_numbers"].shape == (10,)
+    assert out["c6_matrix"].shape == ((0, 0) if model.term.fast_active else (10, 10))
     assert "eeq_charges" not in out
 
 

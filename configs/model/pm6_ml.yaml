@@ -16,7 +16,7 @@ n_elements: 54              # rows of the element embeddings (largest atomic num
 species: [1, 3, 6, 7, 8, 9, 11, 12, 15, 16, 17, 19, 20, 35, 53]  # elements the correction covers
 energy_scale: 1.0           # factor of the correction's per-atom output
 correction_scale: 0.010364269656262174  # eV per unit of the correction's output (the published one predicts kJ/mol)
-pm6: {}                     # options of PM6 (see pm6.yaml)
+pm6: {}                     # options of PM6 (see pm6.yaml), lattice_sum and lattice_cutoff for periodic cells included
 d3:                         # options of D3 (see the d3 dispersion options)
   damping: bj
   s6: 1.0

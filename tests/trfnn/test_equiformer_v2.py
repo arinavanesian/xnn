@@ -546,6 +546,28 @@ def test_compiled_block_wiring_matches_the_reference(monkeypatch):
         assert (fast[key] - value).abs().max() <= 1e-12 * value.abs().max().clamp_min(1.0), key
 
 
+def test_compiled_block_training_without_edges(monkeypatch):
+    """The training fast path gives the reference force-loss gradients for a structure without edges; the
+    compiler is replaced by the identity so the blocks run on a CPU."""
+    import xnn.common.models.compiled as compiled
+    monkeypatch.setattr(compiled, "supported", lambda device, dtype: True)
+    monkeypatch.setattr(compiled, "_SHARED", {})
+    monkeypatch.setattr(torch, "compile", lambda fn, **kw: fn)
+
+    def lone():
+        return structure_to_graph({"pos": np.array([[0.0, 0.0, 0.0], [20.0, 0.0, 0.0]]), "atomic_numbers": [1, 8],
+                                   "cell": np.eye(3) * 30.0, "pbc": [True, True, True]}, 4.0)
+
+    assert lone().edge_index.shape[1] == 0
+    model = _small()
+    ref = _fast_v2_run(model, lone(), False, True)
+    fast = _fast_v2_run(model, lone(), True, True)
+    assert ref.keys() == fast.keys()
+    for key, value in ref.items():
+        assert torch.isfinite(fast[key]).all(), key
+        assert (fast[key] - value).abs().max() <= 1e-12 * value.abs().max().clamp_min(1.0), key
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device")
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
 @pytest.mark.parametrize("train", [False, True])

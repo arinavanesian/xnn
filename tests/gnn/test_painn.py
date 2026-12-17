@@ -812,7 +812,7 @@ def test_filters_recompute(monkeypatch, shared):
     import torch.utils.checkpoint
 
     import xnn.gnn.models.painn as pn
-    from xnn.gnn.models.blocks import set_recompute_radial
+    from xnn.gnn.models import set_recompute_radial
     real, calls = torch.utils.checkpoint.checkpoint, []
 
     def counting(*args, **kwargs):
@@ -863,7 +863,7 @@ def test_filters_recompute_needs_a_gradient(monkeypatch):
     gradient) keep the filters and equal those without recomputation."""
     import torch.utils.checkpoint
 
-    from xnn.gnn.models.blocks import set_recompute_radial
+    from xnn.gnn.models import set_recompute_radial
     real, calls = torch.utils.checkpoint.checkpoint, []
 
     def counting(*args, **kwargs):
@@ -887,7 +887,7 @@ def test_fast_path_recompute(dtype):
     """The fused message blocks with recomputed filters give the reference's energies, forces
     and weight gradients of a force loss."""
     pytest.importorskip("triton")
-    from xnn.gnn.models.blocks import set_recompute_radial
+    from xnn.gnn.models import set_recompute_radial
     model = _small(n_features=32, n_interactions=3).to("cuda", dtype)
     ref = _training_gradients(model, _fast_batch(dtype), False)
     set_recompute_radial(model, True)

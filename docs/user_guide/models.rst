@@ -1384,8 +1384,10 @@ PM6-ML
   Br and I, and the model refuses other elements.
 - Each structure provides its own ``total_charge`` and ``spin_multiplicity``,
   which PM6 uses. Open shells are treated unrestricted.
-- The model covers molecules and refuses a periodic cell, because its correction
-  has no lattice sums.
+- A structure with a cell and ``pbc`` is a crystal. PM6 sums the lattice as
+  described under the semiempirical methods, and D3 and the correction include
+  the periodic images within their cutoffs. Set ``lattice_sum`` among the
+  ``pm6`` options.
 - ``energy`` is the heat of formation in eV, and ``heat_of_formation`` is the
   same value in kcal/mol, as MOPAC reports it. The three parts are returned as
   ``energy_pm6``, ``energy_disp`` and ``energy_ml``. The PM6 outputs, such as
@@ -1410,7 +1412,7 @@ PM6-ML
      cutoff: 5.0                 # Cutoff of the correction; D3 takes its own
      n_features: 128
      n_interactions: 6
-     pm6: {}                     # Options of PM6
+     pm6: {}                     # Options of PM6, e.g. {lattice_sum: ewald} for crystals
      d3: {s9: 1.0}               # Options of D3
 
 
@@ -1489,7 +1491,10 @@ the license that applies to them.
 
 - A structure with a cell and ``pbc`` is a crystal. The methods evaluate it at the Gamma point, as MOPAC does.
 - The default ``lattice_sum="cutoff"`` sums the images of every atom within ``lattice_cutoff`` (30 Angstrom)
-  and reproduces MOPAC. The energy of such a sum depends on the size and shape of the cell.
+  as MOPAC does. The energy of such a sum depends on the size and shape of the cell.
+- MOPAC's energy of a cell changes when the crystal is rotated, because it counts some terms of an atom with
+  its own images twice. xnn counts them once, so its energy does not depend on the orientation. Small cells
+  differ from MOPAC by up to about 0.1 kcal/mol, and cells of 12 Angstrom or more by less than 1e-3 kcal/mol.
 - ``lattice_sum="ewald"`` sums the electrostatics to infinity, so they no longer depend on the cell's
   shape. Use it when you fit to crystals. It needs three periodic axes.
 - A cell must be neutral. Forces and the stress come from the energy, so a trainer can fit to both.

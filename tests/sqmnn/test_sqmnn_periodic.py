@@ -13,6 +13,7 @@ import numpy as np
 import pytest
 import torch
 
+import sqmnn_mopac_periodic_fidelity as stored
 from xnn.common.data import collate, structure_to_graph
 from xnn.common.models import ForceStressOutput
 from xnn.common.models.base import set_pure_float32
@@ -418,16 +419,29 @@ def test_crystal_without_resonance_has_one_energy_per_formula_unit():
     assert _energy(model, cubic_pos, [3, 9] * 4, cubic_cell) / 4.0 == pytest.approx(float(out["energy"][0]), abs=1e-8)
 
 
-def test_own_images_weigh_their_off_diagonal_integrals(monkeypatch):
-    """The weight of the two-electron integrals of two different orbitals on each side between an atom and its
-    own images enters the real-space sum and not the Ewald sum."""
+@pytest.mark.parametrize("method", [PM3, PM6, PM7])
+def test_energy_does_not_depend_on_the_orientation_of_the_cell(method):
+    """A rigid rotation of a crystal, a chain or a skewed cell, leaves its energy in the real-space sums."""
+    q, _ = np.linalg.qr(np.random.default_rng(5).normal(size=(3, 3)))
+    rotation = q * np.sign(np.linalg.det(q))
+    nitrogen = (np.array([[0.0, -0.55, 0.0], [0.0, 0.55, 0.0]]), [7, 7])
+    model = method(**TIGHT)
+    for pos, z, cell, pbc in ((*nitrogen, np.eye(3) * 6.0, [True, False, False]), (*WATER, CELL, None)):
+        before = _energy(model, pos, z, cell, pbc)
+        assert _energy(model, pos @ rotation.T, z, cell @ rotation.T, pbc) == pytest.approx(before, abs=1e-9)
+
+
+def test_mopac_count_of_the_own_images_doubles_their_off_diagonal_integrals():
+    """MOPAC's count of the integrals of an atom with its own images, taken by the comparisons with MOPAC, adds
+    those of two different orbitals on each side once more."""
     pos, z = np.array([[0.0, -0.55, 0.0], [0.0, 0.55, 0.0]]), [7, 7]
-    chain, cell = (np.eye(3) * 10.0, [True, False, False]), (np.eye(3) * 10.0, None)
-    model, ewald = PM3(**TIGHT), PM3(lattice_sum="ewald", **TIGHT)
-    doubled, summed = _energy(model, pos, z, *chain), _energy(ewald, pos, z, *cell)
-    monkeypatch.setattr(periodic, "_OWN_OFF_DIAGONAL", 1.0)
-    assert doubled - _energy(model, pos, z, *chain) > 1e-4
-    assert _energy(ewald, pos, z, *cell) == pytest.approx(summed, abs=1e-10)
+    model, chain = PM3(**TIGHT), (np.eye(3) * 10.0, [True, False, False])
+    once = _energy(model, pos, z, *chain)
+    with stored.mopac_own_count():
+        assert _energy(model, pos, z, *chain) - once > 1e-4
+    W = torch.randn(3, 4, 4, 4, 4, dtype=torch.float64)
+    off = (1.0 - torch.eye(4, dtype=torch.float64))[:, :, None, None] * (1.0 - torch.eye(4, dtype=torch.float64))
+    torch.testing.assert_close(stored._mopac_own_integrals(W), periodic._own_integrals(W) * (1.0 + off))
 
 
 def test_refusals(monkeypatch):

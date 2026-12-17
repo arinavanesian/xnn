@@ -741,7 +741,11 @@ Notes on individual models:
 
   Periodic cells run on the reference path and through the MDI engine, which
   LAMMPS drives with ``fix mdi/qm``. The TorchScript-LAMMPS export covers
-  molecules.
+  molecules. In a cell, xnn counts the terms of an atom with its own images
+  once, so the energy does not change when the crystal is rotated. MOPAC
+  counts some of them twice, and small cells differ from it by up to about
+  0.1 kcal/mol. With MOPAC's count, xnn matches it on cells whose axes lie
+  along x, y and z.
 
   Repeated evaluations of 1000 atoms or more on several CPU threads run
   compiled kernels (see :ref:`howto-fast-paths`). Like MOPAC, the SCF rotates the previous orbitals near convergence instead
@@ -785,7 +789,10 @@ Notes on individual models:
   derivatives, and evaluates small batches on the host. Training steps with a
   force loss and Hessians run through the kernels; k-points use the reference.
 - **PM6-ML.** The correction matches TorchMD-Net to round-off, and the full
-  method matches the MOPAC-ML interface. On the same CPU cores, xnn computes
+  method matches the MOPAC-ML interface. MOPAC-ML does not take periodic cells,
+  so on cells each part is checked against its own reference: PM6 against
+  MOPAC, D3 against simple-dftd3 and the correction against TorchMD-Net. In a
+  cell the PM6 part takes the reference path, and the MDI engine serves cells. On the same CPU cores, xnn computes
   an energy and its gradient in 0.02 to 0.4 times MOPAC-ML's time, for 24 to
   650 atoms. The TorchScript export evaluates one molecule and matches the
   reference to round-off (see :ref:`howto-lammps`). On a GPU, the fast path
@@ -879,15 +886,18 @@ are the same as above.
   faster than its upstream on the same GPU, for evaluation and training. The D3
   and D4 upstreams (simple-dftd3 1.6.0 and dftd4 4.2.0) run only on the CPU.
   There, xnn's PyTorch path computes a molecule over all atom pairs and
-  triangles in one compiled call, and a cell with compiled three-body tiles,
-  both with written-out forces. D3 is faster than simple-dftd3 at every size,
+  triangles in one compiled call, and the three-body term of a cell on CPU
+  kernels, both with written-out forces. D3 is faster than simple-dftd3 at every size,
   0.9 to 1.0 of its time at 21 atoms and down to 0.04 for large systems. D4 is
   faster than dftd4 everywhere except a 21-atom molecule on eight threads, where it
-  takes 1.13 to 1.28 of dftd4's time. The optional C++ kernels (see :ref:`howto-fast-paths-cpu`)
+  takes 1.13 to 1.28 of dftd4's time. Dense cells with the three-body term
+  take 0.25 to 0.74 of the time of simple-dftd3 1.7.0 and 0.37 to 0.53 of
+  dftd4 4.3.1, on one and 16 threads. The optional C++ kernels (see :ref:`howto-fast-paths-cpu`)
   are faster than dftd4 at every size, so the D4 Reference-Path cell is orange.
-  On a GPU the three-body kernels are twice differentiable, so a training step
-  with a force loss also runs them. They do not differentiate ``s9``, ``a1`` or
-  ``a2``. When those are trained, the reference three-body term runs.
+  The three-body kernels are twice differentiable on GPUs and CPUs, so a
+  training step with a force loss also runs them. They do not differentiate
+  ``s9``, ``a1`` or ``a2``. When those are trained, the reference three-body
+  term runs.
 - **D3, D4 and LES, Mixed.** By default a float32 model keeps a few steps in
   float64: the optional C++ kernels of D3, the refinement of D4's charges, and
   in LES the phase factors of the reciprocal sum and the refinement of

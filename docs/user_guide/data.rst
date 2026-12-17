@@ -233,8 +233,9 @@ Currently, the following datasets are available:
   
   - Available arguments: ``system``: ``carbon_chain``, ``ag_clusters``,
     ``nacl_clusters``, ``au2_mgo`` (periodic) or ``au2_mgo_minima`` (its four
-    DFT-optimized structures). The molecular sets and the minima are CC BY-NC
-    4.0.
+    DFT-optimized structures). The data comes under the CC BY-NC 4.0 license of
+    its source repositories, and the first download warns that using it means
+    accepting that license.
 
 - ``spookynet_states``: the electronic-state sets of the SpookyNet paper
   (`Unke et al., Nat. Commun. 12, 7273 (2021)
@@ -279,9 +280,11 @@ Currently, the following datasets are available:
 
 - ``s22`` / ``s66``: the S22 and S66 noncovalent dimers at their reference
   geometries with per-atom ``fragment`` labels and CCSD(T)/CBS
-  ``interaction_energy`` (kcal/mol).
-  
-  - Available arguments: ``reference`` (``original`` or, for S22, ``revised``).
+  ``interaction_energy`` (kcal/mol). The geometries and reference values come
+  from the GMTKN55 files.
+
+  - Available arguments: ``version`` (``v2``, the default, or ``v1``). S22 is
+    the same in both; S66 ``v2`` holds the updated reference values.
 
 - ``gmtkn55``: the GMTKN55 database (`Goerigk et al., Phys. Chem. Chem. Phys.
   19, 32184 (2017) <https://doi.org/10.1039/C7CP04913G>`_), 55 sets of

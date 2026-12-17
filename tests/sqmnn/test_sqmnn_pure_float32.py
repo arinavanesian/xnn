@@ -161,6 +161,21 @@ def test_nddo_float32_matches_float64(cls):
     assert float((out["charges"].double() - ref["charges"]).abs().max()) < 1e-5
 
 
+def test_nddo_float32_with_bond_order_terms():
+    """With bond-order terms, the pure float32 energy, forces and per-atom energies agree with float64 and the
+    per-atom energies add up to the energy."""
+    pos, z = np.array([[0, 0, -1.695], [0, 0, -0.635], [0, 0, 0.635], [0, 0, 1.695]]), [1, 6, 6, 1]
+    options = dict(yne_switch="off", bond_order_terms={"C-C": [11.09, 2.20, 2.65]})
+    ref = ForceStressOutput(PM7(**options), compute_stress=False)(_graph(pos, z, torch.float64))
+    out = _pure(PM7(**options))(_graph(pos, z))
+    _check_float32(out)
+    tol = 2.0 * EPS * _magnitude(ref)
+    assert abs(float(out["energy"]) - float(ref["energy"])) < tol
+    assert float((out["forces"].double() - ref["forces"]).abs().max()) < tol
+    assert float((out["node_energy"].double() - ref["node_energy"]).abs().max()) < tol
+    assert abs(float(out["node_energy"].double().sum()) - float(out["energy"])) < tol
+
+
 def test_nddo_float32_batch_with_an_open_shell():
     """A batch of a closed and an open shell (restricted and unrestricted runs, further cold starts) stays in
     float32 and agrees with float64."""

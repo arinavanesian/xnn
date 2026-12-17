@@ -357,6 +357,25 @@ def test_recomputed_image_sums_match_the_kept_ones(monkeypatch, lattice_sum, gro
     assert float(ref_grads["ZS"].abs().max()) > 0.0
 
 
+@pytest.mark.parametrize("lattice_sum", ["cutoff", "ewald"])
+def test_chunks_of_image_pairs_leave_the_results(monkeypatch, lattice_sum):
+    """Image pairs passed to the pair kernel in chunks of a few give the energy, forces and stress of the
+    default chunks."""
+    model = ForceStressOutput(PM3(lattice_sum=lattice_sum, lattice_cutoff=CUTOFF, **TIGHT), compute_stress=True)
+    assert periodic._pair_chunk(4, 4) == 20000 and periodic._pair_chunk(9, 9) == 1250
+    assert periodic._pair_chunk(1, 1) == periodic._CHUNK_MOST and periodic._pair_chunk(4, 1) > 20000
+
+    def run():
+        return model.eval()(collate([_structure(*FORMALDEHYDE, CELL), _structure(*WATER, np.eye(3) * 6.4)]))
+
+    ref = run()
+    monkeypatch.setattr(periodic, "_CHUNK_LEAST", 37)
+    monkeypatch.setattr(periodic, "_CHUNK_MOST", 37)
+    out = run()
+    for key, tol in (("energy", 1e-9), ("forces", 1e-8), ("stress", 1e-9)):
+        assert torch.allclose(out[key], ref[key], rtol=0.0, atol=tol), key
+
+
 @pytest.mark.parametrize("cls", [PM6, PM7])
 def test_d_orbitals_with_ewald_sums(cls, monkeypatch):
     """A cell with d orbitals and Ewald sums: converged, unchanged when atoms move by lattice vectors, and the

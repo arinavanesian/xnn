@@ -7,9 +7,11 @@ import numpy as np
 import pytest
 import torch
 
-from float64_guard import assert_no_float64, float64_ops
+from float64_guard import assert_no_float32, assert_no_float64, float64_ops
 from test_pm6ml import AMMONIUM, _correction, _graph
-from test_sqmnn_pure_float32 import EPS, _default_dtype, numpy_float64  # noqa: F401
+from test_pm6ml_periodic import CELL, DIMER, SHORT_D3
+from test_pm6ml_periodic import _graph as _cell_graph
+from test_sqmnn_pure_float32 import EPS, _default_dtype, _magnitude, numpy_float32, numpy_float64  # noqa: F401
 from xnn.common.models import ForceStressOutput
 from xnn.common.models.base import set_pure_float32
 from xnn.hybnn.models import PM6ML
@@ -139,3 +141,54 @@ def test_pm6_is_told_the_dtype_of_the_correction():
     assert _floating_dtype(torch.nn.Identity()) == torch.float64
     assert _model().model._pm6().model_dtype == torch.float64
     assert _model().float().model._pm6().model_dtype == torch.float32
+
+
+def _cell_model(lattice_sum, pure):
+    """A PM6-ML cell model with a small random correction (built in float64), pure float32 or float64."""
+    previous = torch.get_default_dtype()
+    torch.set_default_dtype(torch.float64)
+    try:
+        model = PM6ML(_correction(8), PM6(lattice_sum=lattice_sum, lattice_cutoff=9.0), **SHORT_D3)
+    finally:
+        torch.set_default_dtype(previous)
+    if pure:
+        model = set_pure_float32(model.float())
+    return ForceStressOutput(model, compute_stress=True).eval()
+
+
+def _cell(dtype):
+    return _cell_graph(*DIMER, CELL, max(SHORT_D3["cutoff_pair"], SHORT_D3["cutoff_cn"]), dtype)
+
+
+@pytest.mark.parametrize("lattice_sum", ["cutoff", "ewald"])
+def test_pm6ml_cell_runs_in_float32(lattice_sum):
+    """A pure float32 PM6-ML cell makes no float64 tensor or host array in its energy, forces and stress, which
+    agree with the float64 cell within the round-off of the summed terms."""
+    wrapped = _cell_model(lattice_sum, True)
+    wrapped(_cell(torch.float32))                                        # the constant tables
+    out, found = numpy_float64(assert_no_float64, wrapped, _cell(torch.float32))
+    assert not found
+    for key, value in out.items():
+        if isinstance(value, torch.Tensor) and value.is_floating_point():
+            assert value.dtype == torch.float32, key
+    ref = _cell_model(lattice_sum, False)(_cell(torch.float64))
+    tol = 50.0 * EPS * _magnitude(ref)
+    assert abs(float(out["energy"][0]) - float(ref["energy"][0])) < tol
+    assert float((out["forces"].double() - ref["forces"]).abs().max()) < tol
+    volume = abs(float(np.linalg.det(CELL)))
+    edge = float(np.linalg.norm(CELL, axis=1).max())
+    assert float((out["stress"].double() - ref["stress"]).abs().max()) * volume < tol * edge
+
+
+@pytest.mark.parametrize("lattice_sum", ["cutoff", "ewald"])
+def test_pm6ml_cell_runs_in_float64(lattice_sum):
+    """A float64 PM6-ML cell makes no tensor or host array of a narrower precision in its energy, forces and
+    stress, whatever the default dtype."""
+    wrapped = _cell_model(lattice_sum, False)
+    wrapped(_cell(torch.float64))                                        # the constant tables
+    out, found = numpy_float32(assert_no_float32, wrapped, _cell(torch.float64))
+    assert not found
+    for key, value in out.items():
+        if isinstance(value, torch.Tensor) and value.is_floating_point():
+            assert value.dtype == torch.float64, key
+

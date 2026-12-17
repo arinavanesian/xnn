@@ -108,16 +108,6 @@ def test_unsupported_element():
         model(_graph(silane, model.cutoff))
 
 
-def test_periodic_cell_is_refused():
-    """A structure with a periodic cell raises: the correction has no lattice sums."""
-    model = PM6ML(_correction()).eval()
-    z, pos = WATER
-    s = {"pos": torch.tensor(np.asarray(pos)), "atomic_numbers": np.asarray(z), "total_charge": 0.0,
-         "cell": torch.eye(3, dtype=torch.float64) * 12.0, "pbc": torch.ones(3, dtype=torch.bool)}
-    with pytest.raises(ValueError, match="periodic cells are not supported"):
-        model(structure_to_graph(s, model.cutoff))
-
-
 def test_float32_cast_keeps_pm6_in_float64():
     """A float32 model casts the correction and D3 but keeps PM6's tables exact."""
     model = PM6ML(_correction()).eval()

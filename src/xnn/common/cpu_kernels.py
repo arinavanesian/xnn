@@ -65,6 +65,9 @@ _MATH = {"sqrt": "std::sqrt", "exp": "std::exp", "log": "std::log", "abs": "std:
 _UNROLL = 256
 _IDENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _BLOCK_SHIFT = 8
+# bytes from which the threads' buffers of a target are allocated zeroed (fresh pages, resident where a thread
+# first adds); smaller buffers come from the heap and each thread zeroes its own part (its pages on its memory)
+_LAZY_BYTES = 64 << 20
 
 _OVERRIDES: dict = {}
 
@@ -984,8 +987,8 @@ def translate(kernel, args: tuple, meta: dict, balanced: bool = False) -> tuple:
         raise Unsupported(f"atomic adds into {sorted(both)}, also loaded or stored")
     targets = sorted(tr.targets)
     sig = "(void** tp, const double* fp, const int64_t* ip, const int64_t* np, int64_t n_programs, int n_threads)"
-    lines = ["#include <cstdint>", "#include <cmath>", "#include <limits>", "#include <algorithm>",
-             "#include <vector>", "#include <omp.h>", ""]
+    lines = ["#include <cstdint>", "#include <cstdlib>", "#include <cmath>", "#include <limits>",
+             "#include <algorithm>", "#include <vector>", "#include <omp.h>", ""]
     ti = 0
     index = {}
     for name, kind, _ in runtime:
@@ -994,13 +997,15 @@ def translate(kernel, args: tuple, meta: dict, balanced: bool = False) -> tuple:
             ti += 1
     # the threads' buffers of the atomic adds, kept between launches: each thread's buffer and marks on cache
     # lines of their own (adds into a few entries, the energy totals, would otherwise share a line between all
-    # threads), allocated by setup and zeroed by the threads that use them (their pages on those threads' memory)
+    # threads), allocated by setup and zeroed by the threads that use them (their pages on those threads' memory);
+    # from _LAZY_BYTES allocated zeroed instead, so the pages become resident where a thread first adds and a
+    # thread whose adds stay in a part of a target holds only that part
     sizes = []
     for name in targets:
         ty = _C[tr.targets[name]]
         lines += [f"static {ty}* all_{name} = nullptr;", f"static uint8_t* allmk_{name} = nullptr;",
                   f"static int64_t size_{name} = -1;", f"static int64_t msize_{name} = -1;",
-                  f"static bool fresh_{name} = false;"]
+                  f"static bool fresh_{name} = false;", f"static bool freshmk_{name} = false;"]
         sizes += [f"  const int64_t n_{name} = np[{index[name]}];",
                   f"  const int64_t nb_{name} = (n_{name} + {(1 << _BLOCK_SHIFT) - 1}) >> {_BLOCK_SHIFT};",
                   f"  const int64_t sn_{name} = ((n_{name} + 15) / 16) * 16 + 16;",
@@ -1010,16 +1015,26 @@ def translate(kernel, args: tuple, meta: dict, balanced: bool = False) -> tuple:
         ty = _C[tr.targets[name]]
         # the buffers only grow: a launch leaves them zero, so a smaller layout reuses them (a kernel called on
         # tensors of alternating sizes would otherwise free and fault in its buffers on every call)
-        lines += [f"  fresh_{name} = false;",
+        lines += [f"  fresh_{name} = false; freshmk_{name} = false;",
                   f"  if (size_{name} < (int64_t)T * sn_{name}) {{",
-                  f"    delete[] all_{name};",
-                  f"    all_{name} = new {ty}[(size_t)T * sn_{name}];",
-                  f"    size_{name} = (int64_t)T * sn_{name}; fresh_{name} = true;",
+                  f"    std::free(all_{name});",
+                  f"    const size_t bytes = (size_t)T * sn_{name} * sizeof({ty});",
+                  f"    if (bytes >= (size_t){_LAZY_BYTES}) {{",
+                  f"      all_{name} = static_cast<{ty}*>(std::calloc((size_t)T * sn_{name}, sizeof({ty})));",
+                  "    } else {",
+                  f"      all_{name} = static_cast<{ty}*>(std::malloc(bytes)); fresh_{name} = true;",
+                  "    }",
+                  f"    size_{name} = (int64_t)T * sn_{name};",
                   "  }",
                   f"  if (msize_{name} < (int64_t)T * smk_{name}) {{",
-                  f"    delete[] allmk_{name};",
-                  f"    allmk_{name} = new uint8_t[(size_t)T * smk_{name}];",
-                  f"    msize_{name} = (int64_t)T * smk_{name}; fresh_{name} = true;",
+                  f"    std::free(allmk_{name});",
+                  f"    if ((size_t)T * sn_{name} * sizeof({ty}) >= (size_t){_LAZY_BYTES}) {{",
+                  f"      allmk_{name} = static_cast<uint8_t*>(std::calloc((size_t)T * smk_{name}, 1));",
+                  "    } else {",
+                  f"      allmk_{name} = static_cast<uint8_t*>(std::malloc((size_t)T * smk_{name}));"
+                  f" freshmk_{name} = true;",
+                  "    }",
+                  f"    msize_{name} = (int64_t)T * smk_{name};",
                   "  }"]
     lines.append("}")
     # body: one thread's share inside a parallel region of n_threads threads, its adds summed into the tensors
@@ -1051,8 +1066,8 @@ def translate(kernel, args: tuple, meta: dict, balanced: bool = False) -> tuple:
             else:
                 lines += [f"    {ty}* __restrict__ buf_{name} = all_{name} + (size_t)tid * sn_{name};",
                           f"    uint8_t* __restrict__ mk_{name} = allmk_{name} + (size_t)tid * smk_{name};",
-                          f"    if (fresh_{name}) {{ std::fill(buf_{name}, buf_{name} + sn_{name}, ({ty})0); "
-                          f"std::fill(mk_{name}, mk_{name} + smk_{name}, (uint8_t)0); }}"]
+                          f"    if (fresh_{name}) std::fill(buf_{name}, buf_{name} + sn_{name}, ({ty})0);",
+                          f"    if (freshmk_{name}) std::fill(mk_{name}, mk_{name} + smk_{name}, (uint8_t)0);"]
         # the programs in chunks taken by the threads as they finish (programs of uneven work, rows of a half
         # list, stay balanced; a chunk keeps neighboring programs on one thread)
         if balanced:
@@ -1092,6 +1107,12 @@ def translate(kernel, args: tuple, meta: dict, balanced: bool = False) -> tuple:
               "  setup(tp, fp, ip, np, n_programs, n_threads);",
               "  #pragma omp parallel num_threads(n_threads)",
               "  body(tp, fp, ip, np, n_programs, n_threads);", "}", ""]
+    # the buffers freed on request (the next setup allocates and zeroes them again)
+    lines.append('extern "C" void release() {')
+    for name in targets:
+        lines += [f"  std::free(all_{name}); all_{name} = nullptr; size_{name} = -1;",
+                  f"  std::free(allmk_{name}); allmk_{name} = nullptr; msize_{name} = -1;"]
+    lines += ["}", ""]
     return "\n".join(lines), targets
 
 
@@ -1204,6 +1225,8 @@ def _compile(src: str, symbol: str) -> ctypes.CDLL:
             os.replace(cpp, so.with_suffix(".cpp"))
     lib = ctypes.CDLL(str(so))
     if symbol == "run":
+        lib.release.restype = None
+        lib.release.argtypes = []
         lib.run.restype = None
         lib.run.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_double),
                             ctypes.POINTER(ctypes.c_int64), ctypes.POINTER(ctypes.c_int64), ctypes.c_int64,
@@ -1257,6 +1280,11 @@ class Launch:
     def __call__(self):
         if self.n > 0:
             self.lib.run(self.tp, self.fp, self.ip, self.np, self.n, torch.get_num_threads())
+
+    def release(self):
+        """Free the per-thread buffers of the kernel's atomic adds, which launches otherwise keep for the next
+        call (the next launch of the kernel allocates them again)."""
+        self.lib.release()
 
 
 def prepare(kernel, grid, *args, balance: Optional[torch.Tensor] = None, **meta) -> Launch:

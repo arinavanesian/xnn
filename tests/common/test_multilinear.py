@@ -36,6 +36,20 @@ def test_first_and_second_derivatives(monkeypatch, edges):
     assert torch.autograd.gradgradcheck(lambda x, z: ml.multilinear(_Product(), x, z), (a, b))
 
 
+def test_functorch_transforms_run_through_a_block():
+    """torch.func.vjp, and a vjp of a vjp, run through a block and give its first and second derivatives."""
+    from torch.func import vjp
+    gen = torch.Generator().manual_seed(1)
+    a, b, g = (torch.randn(4, dtype=torch.float64, generator=gen) for _ in range(3))
+    y, pull = vjp(lambda x, z: ml.multilinear(_Product(), x, z), a, b)
+    ga, gb = pull(g)
+    assert torch.equal(y, a * b) and torch.allclose(ga, g * b) and torch.allclose(gb, g * a)
+    c = torch.randn(4, dtype=torch.float64, generator=gen)
+    _, pull2 = vjp(lambda x, z: vjp(lambda u, v: ml.multilinear(_Product(), u, v), x, z)[1](g)[0], a, b)
+    da, db = pull2(c)
+    assert torch.allclose(da, torch.zeros_like(a)) and torch.allclose(db, g * c)
+
+
 def test_the_interface_is_abstract():
     """A block must implement its value and its adjoints."""
     block = ml.MultilinearBlock()

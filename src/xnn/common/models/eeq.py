@@ -50,7 +50,7 @@ none of this scripts, so TorchScript exports keep the dense path.
 from __future__ import annotations
 
 import math
-from typing import Optional
+from typing import Optional, Tuple
 
 import torch
 from torch import Tensor
@@ -73,6 +73,8 @@ ROW_CHUNK = 2048
 #: largest ``N x N_G`` structure-factor table kept in memory (float64: 3.2 GB);
 #: beyond it the reciprocal sum is evaluated in chunks of G vectors
 SF_BUDGET = 2 * 10 ** 8
+#: edges per block of the real-space kernel and of its differentiable sum (recompute blocks)
+EDGE_CHUNK = 1 << 20
 
 _SQRT_PI = math.sqrt(math.pi)
 _SQRT_2_PI = math.sqrt(2.0 / math.pi)
@@ -191,7 +193,8 @@ class EEQSystem:
         Positions in bohr, ``(N, 3)``; molecular kernel and structure factors.
     edge_index, edge_vec : Tensor or None
         Directed neighbor list within the real-space cutoff (periodic case),
-        ``(2, E)`` and ``(E, 3)`` in bohr; ``None`` for a molecule.
+        ``(2, E)`` and ``(E, 3)`` in bohr; ``None`` for a molecule. The
+        vectors only give the kernel values and are not kept.
     alpha : float
         Ewald splitting parameter (periodic case), 0 for a molecule.
     gvec, gfac, grid : Tensor or None
@@ -211,6 +214,9 @@ class EEQSystem:
         conjugate-gradient tolerances are already at the float32 level in
         float32 (relative residual ``max(1e-12, 100 eps) = 1.2e-5``; with
         :class:`EEQReuse` 1e-6).
+    kernel : Tensor or None
+        The real-space kernel values of the edges ``(E,)`` (:func:`real_kernel_slope`),
+        given instead of ``edge_vec`` (periodic case).
     """
 
     #: keep the ``(N, N_G)`` cos / sin tables when they fit in :data:`SF_BUDGET`
@@ -222,7 +228,8 @@ class EEQSystem:
                  alpha: float = 0.0, gvec: Optional[Tensor] = None,
                  gfac: Optional[Tensor] = None, grid: Optional[Tensor] = None,
                  solver: str = "auto", reuse: Optional["EEQReuse"] = None,
-                 signature: Optional[tuple] = None, keep_dtype: bool = False):
+                 signature: Optional[tuple] = None, keep_dtype: bool = False,
+                 kernel: Optional[Tensor] = None):
         self.n = pos.shape[0]
         self.keep_dtype = bool(keep_dtype)
         self.diag = diag.detach()
@@ -231,7 +238,6 @@ class EEQSystem:
         self.periodic = edge_index is not None
         self.alpha = float(alpha)
         self.edge_index = edge_index
-        self.edge_vec = edge_vec.detach() if edge_vec is not None else None
         self.gvec = gvec
         self.gfac = gfac
         self.grid = grid
@@ -244,10 +250,17 @@ class EEQSystem:
         self._y_ones = None        # A^-1 1 (CG path)
         self._sf = None            # (C, S) structure factors when they fit
         if self.periodic:
-            r = torch.linalg.norm(self.edge_vec, dim=-1)
-            src, dst = edge_index[0], edge_index[1]
-            gamma = torch.rsqrt(self.rad[src] ** 2 + self.rad[dst] ** 2)
-            self.kernel_e = _real_kernel(r, gamma, self.alpha)
+            if kernel is not None:
+                self.kernel_e = kernel.detach()
+            else:
+                # in blocks of edges: the per-edge temporaries of one block at a time
+                vec = edge_vec.detach()
+                self.kernel_e = vec.new_empty(edge_index.shape[1])
+                for e0 in range(0, int(edge_index.shape[1]), EDGE_CHUNK):
+                    e1 = min(e0 + EDGE_CHUNK, int(edge_index.shape[1]))
+                    src, dst = edge_index[0, e0:e1], edge_index[1, e0:e1]
+                    gamma = torch.rsqrt(self.rad[src] ** 2 + self.rad[dst] ** 2)
+                    self.kernel_e[e0:e1] = _real_kernel(torch.linalg.norm(vec[e0:e1], dim=-1), gamma, self.alpha)
             n_g = int(gvec.shape[0])
             if self.keep_structure_factors and self.n * n_g <= SF_BUDGET:
                 phase = self.pos @ gvec.t()
@@ -382,15 +395,16 @@ class EEQSystem:
         """
         out = diag * q
         if self.periodic:
-            src, dst = self.edge_index[0], self.edge_index[1]
-            r = torch.linalg.norm(edge_vec, dim=-1)
-            gamma = torch.rsqrt(rad[src] ** 2 + rad[dst] ** 2)
-            out = out + scatter_sum(_real_kernel(r, gamma, self.alpha) * q[src], dst, self.n)
-            gvec, gfac = reciprocal_weights(self.grid, cell, self.alpha)
-            step = self.n_g if self._sf is not None else max(1, SF_BUDGET // max(self.n, 1))
-            for g0 in range(0, self.n_g, step):
-                out = out + recompute(_reciprocal_block, pos, q, gvec[g0:g0 + step],
-                                      gfac[g0:g0 + step])
+            n_edges = int(self.edge_index.shape[1])
+            if n_edges <= EDGE_CHUNK:
+                out = out + _real_block(self.edge_index, edge_vec, rad, q, self.alpha, self.n)
+            else:
+                # recompute blocks of edges: the backward passes keep the inputs only
+                for e0 in range(0, n_edges, EDGE_CHUNK):
+                    e1 = min(e0 + EDGE_CHUNK, n_edges)
+                    out = out + recompute(lambda ei, v, a, c: _real_block(ei, v, a, c, self.alpha, self.n),
+                                          self.edge_index[:, e0:e1], edge_vec[e0:e1], rad, q)
+            out = out + self.apply_reciprocal_differentiable(pos, q, cell)
         else:
             blocks = []
             for i0 in range(0, self.n, ROW_CHUNK):
@@ -398,6 +412,16 @@ class EEQSystem:
                 blocks.append(recompute(lambda p, a, v, i0=i0, i1=i1: _molecular_block_matvec(p, a, v, i0, i1),
                                         pos, rad, q))
             out = out + torch.cat(blocks)
+        return out
+
+    def apply_reciprocal_differentiable(self, pos: Tensor, q: Tensor, cell: Tensor) -> Tensor:
+        """The reciprocal-space part of ``A(r) q`` on live positions and cell, in recomputed blocks of G vectors
+        (periodic case)."""
+        gvec, gfac = reciprocal_weights(self.grid, cell, self.alpha)
+        step = self.n_g if self._sf is not None else max(1, SF_BUDGET // max(self.n, 1))
+        out = torch.zeros_like(q)
+        for g0 in range(0, self.n_g, step):
+            out = out + recompute(_reciprocal_block, pos, q, gvec[g0:g0 + step], gfac[g0:g0 + step])
         return out
 
 
@@ -607,6 +631,22 @@ def _real_kernel(r: Tensor, gamma: Tensor, alpha: float) -> Tensor:
     if alpha > 0.0:
         k = k - torch.erf(alpha * r)
     return k / r
+
+
+def real_kernel_slope(r: Tensor, gamma: Tensor, alpha: float) -> Tuple[Tensor, Tensor]:
+    """The real-space kernel ``[erf(gamma r) - erf(alpha r)] / r`` and its derivative in ``r``."""
+    k = _real_kernel(r, gamma, alpha)
+    slope = 2.0 / _SQRT_PI * gamma * torch.exp(-(gamma * r) ** 2)
+    if alpha > 0.0:
+        slope = slope - 2.0 / _SQRT_PI * alpha * torch.exp(-(alpha * r) ** 2)
+    return k, (slope - k) / r
+
+
+def _real_block(edge_index: Tensor, edge_vec: Tensor, rad: Tensor, q: Tensor, alpha: float, n: int) -> Tensor:
+    """The real-space part of ``A(r) q`` over the edges given (live vectors in bohr)."""
+    src, dst = edge_index[0], edge_index[1]
+    gamma = torch.rsqrt(rad[src] ** 2 + rad[dst] ** 2)
+    return scatter_sum(_real_kernel(torch.linalg.norm(edge_vec, dim=-1), gamma, alpha) * q[src], dst, n)
 
 
 def _molecular_block(pos: Tensor, rad: Tensor, i0: int, i1: int) -> Tensor:
