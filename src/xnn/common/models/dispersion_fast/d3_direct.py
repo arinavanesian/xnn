@@ -4,9 +4,11 @@ The reference (:class:`~xnn.common.models.d3.DFTD3`) gets its forces and stress 
 pass through every tensor operation of the evaluation. Here the derivatives are written out: the
 coordination numbers with their slope per edge, the Gaussian reference weights with their slope
 in the coordination number, the pair C6 with their derivatives in both coordination numbers, the
-pair energies with their slope in the distance, and the three-body term from the compiled tiles of
-:mod:`~xnn.common.models.dispersion_fast.atm_cpu` with their gradient
-(:func:`~xnn.common.models.dispersion_fast.atm_cpu.three_body_direct`). The derivatives through the
+pair energies with their slope in the distance, and the three-body term from the lane kernels of
+:mod:`~xnn.common.models.dispersion_fast.atm_lanes` (:func:`~xnn.common.models.dispersion_fast.atm_lanes.direct`;
+for more atoms than their buffers hold, :func:`~xnn.common.models.dispersion_fast.atm_lanes.direct_factors` on the
+C6 factor rows; where no CPU kernels build, the compiled tiles of
+:func:`~xnn.common.models.dispersion_fast.atm_cpu.three_body_direct`) with its gradient. The derivatives through the
 C6 collect on the coordination numbers, which carry them to the edges; the edge gradient gives the
 forces and the strain derivative (the stress). Evaluation only: the outputs carry no autograd graph.
 
@@ -22,7 +24,10 @@ from typing import Any, Callable, Dict, NamedTuple, Optional, Tuple
 import torch
 from torch import Tensor
 
+from ..dispersion import PAIR_BLOCK, PAIR_BLOCKS_FROM, edge_geometry_vectors
+from . import dense_lanes_apply, lanes_apply
 from .atm_cpu import Plan, _atm_slopes, _switch_slope, available, three_body_direct
+from .cpu import MAX_DENSE_ATOMS
 
 #: Neighbors per tile of the three-body term for molecules (fastest at 81 and 375 atoms on one and eight threads).
 DIRECT_TILE = 16
@@ -94,6 +99,25 @@ def _reference_weights(refcn: Tensor, nref: Tensor, wf: float, z: Tensor, cn: Te
 
 
 @torch.no_grad()
+def edge_vector_rows(data, dtype: torch.dtype) -> Callable[[Any], Tensor]:
+    """A function of edge rows (a slice or indices) giving their vectors (Angstrom, ``dtype``), formed from the
+    positions, cells and image shifts as :meth:`~xnn.common.data.AtomicGraph.edge_vectors` forms them: all of them
+    once below :data:`~xnn.common.models.dispersion.PAIR_BLOCKS_FROM` edges, the rows asked for above."""
+    pos = data.pos.detach()
+    cell = data.cell.detach().to(pos.dtype) if data.cell is not None else pos.new_zeros(0)
+    shifts = data.cell_shifts if data.cell is not None else data.edge_index.new_zeros(0)
+    n_edges = int(data.edge_index.shape[1])
+
+    def form(rows: Any) -> Tensor:
+        with torch.no_grad():
+            sh = shifts[rows] if shifts.numel() > 0 else shifts
+            return edge_geometry_vectors(pos, cell, data.edge_index[:, rows], sh, data.batch,
+                                         data.model_dtype).to(dtype)
+
+    whole = form(slice(0, n_edges)) if n_edges <= PAIR_BLOCKS_FROM else None
+    return (lambda rows: whole[rows]) if whole is not None else form
+
+
 def d3_direct(term, data):
     """D3 of a batched graph with its forces, no autograd: the energies per atom and per structure ``(B, 3)``
     (total, two-body, three-body; eV), the features ``(N, 2)`` (coordination number, homoatomic C6), the
@@ -105,20 +129,51 @@ def d3_direct(term, data):
     z, batch = data.atomic_numbers, data.batch
     n = z.shape[0]
     src, dst = data.edge_index[0], data.edge_index[1]
-    vec_a = data.edge_vectors().detach().to(term.c6ref.dtype)
-    vec = vec_a / b
-    r = torch.linalg.norm(vec, dim=-1)
-    zi, zj = z[dst], z[src]
-    # coordination numbers and their slope per edge
-    rc = term.rcov[zi] + term.rcov[zj]
-    ex = torch.exp(-term.kcn * (rc / r - 1.0))
-    in_cn = r <= term.cutoff_cn / b
-    count = torch.where(in_cn, 1.0 / (1.0 + ex), torch.zeros_like(r))
-    dcount = -count * count * ex * term.kcn * rc / (r * r)
-    cn = r.new_zeros(n).index_add(0, dst, count)
+    n_edges = int(data.edge_index.shape[1])
+    # the edges in blocks: per-edge intermediates (the vectors included, formed from the geometry as
+    # AtomicGraph.edge_vectors forms them) for one block at a time, the derivatives scattered at once
+    blocks = [(e0, min(e0 + PAIR_BLOCK, n_edges)) for e0 in range(0, n_edges, PAIR_BLOCK)]
+    dtype = term.c6ref.dtype
+    forces = data.pos.new_zeros((n, 3), dtype=dtype)
+    strain = data.pos.new_zeros((data.num_graphs, 3, 3), dtype=dtype)
+    vectors = edge_vector_rows(data, dtype)
+
+    def edges(e0: int, e1: int):
+        """The block's lengths (bohr), centers, neighbors and their atomic numbers."""
+        d, s = dst[e0:e1], src[e0:e1]
+        return torch.linalg.norm(vectors(slice(e0, e1)) / b, dim=-1), d, s, z[d], z[s]
+
+    def counting(r: Tensor, zi: Tensor, zj: Tensor) -> Tuple[Tensor, Tensor]:
+        """The coordination-number counts of edges and their slopes in the length."""
+        rc = term.rcov[zi] + term.rcov[zj]
+        ex = torch.exp(-term.kcn * (rc / r - 1.0))
+        count = torch.where(r <= term.cutoff_cn / b, 1.0 / (1.0 + ex), torch.zeros_like(r))
+        return count, -count * count * ex * term.kcn * rc / (r * r)
+
+    def scatter(vec: Tensor, d: Tensor, s: Tensor, grad: Tensor) -> None:
+        """Add the energy gradient in the edge vectors ``vec`` (Angstrom; hartree / bohr) to the forces and
+        strain."""
+        grad = grad * (hartree / b)
+        forces.index_add_(0, d, -grad).index_add_(0, s, grad)
+        if data.num_graphs == 1:
+            strain[0] += vec.t() @ grad
+        else:
+            strain.index_add_(0, batch[d], vec[:, :, None] * grad[:, None, :])
+
+    # the pair and coordination-number terms depend on the edge lengths only: their gradient in an edge vector is
+    # a coefficient per edge times the vector, collected over the passes and scattered once
+    coef = forces.new_zeros(n_edges)
+    cn_slope = forces.new_zeros(n_edges)
+    cn = forces.new_zeros(n)
+    for e0, e1 in blocks:
+        r, d, _, zi, zj = edges(e0, e1)
+        count, dcount = counting(r, zi, zj)
+        cn.index_add_(0, d, count)
+        cn_slope[e0:e1] = dcount / r
     w, dw = _weights(term, z, cn)
-    # pair C6 and their derivatives in the first and second coordination number, (N, N): C6_ij = <f_i, g_j> with
-    # f_i[s, b] = sum_a W_ia C6ref[a, b, Z_i, Z_s] over the species s present and g_j[s, b] = W_jb at Z_j only
+    # pair C6 and their derivatives in the first and second coordination number: C6_ij = <f_i, g_j> with
+    # f_i[s, b] = sum_a W_ia C6ref[a, b, Z_i, Z_s] over the species s present and g_j[s, b] = W_jb at Z_j only;
+    # as (N, N) matrices up to MAX_DENSE_ATOMS atoms, per edge from the factor rows above
     species, spec = torch.unique(z, return_inverse=True)
     ref = term.c6ref[:, :, z][:, :, :, species]                       # (7, 7, N, S)
     f = torch.einsum("ia,abis->isb", w, ref).reshape(n, -1)
@@ -126,50 +181,76 @@ def d3_direct(term, data):
     own = torch.nn.functional.one_hot(spec, species.shape[0]).to(w.dtype)[:, :, None]
     g = (own * w[:, None, :]).reshape(n, -1)
     dg = (own * dw[:, None, :]).reshape(n, -1)
-    c6m, dc6m, dc6n = f @ g.t(), df @ g.t(), f @ dg.t()
+    dense = n <= MAX_DENSE_ATOMS
+    c6m, dc6m, dc6n = (f @ g.t(), df @ g.t(), f @ dg.t()) if dense else (None, None, None)
     # two-body sum: every directed edge gives half its pair energy to its center
-    c6 = c6m[dst, src]
-    rr = 3.0 * term.r4r2[zi] * term.r4r2[zj]
-    r0 = term.pair_radius(zi, zj)
-    g, dg = _damped(term, r, r0, rr)
-    in_pair = r <= term.cutoff_pair / b
+    e2, dcn = cn.new_zeros(n), cn.new_zeros(n)
     width = term.switch_width_pair / b
-    if width > 0.0:
-        s, ds = _switch_slope(r, term.cutoff_pair / b, width)
-    else:
-        s, ds = torch.ones_like(r), torch.zeros_like(r)
-    s, ds = torch.where(in_pair, s, torch.zeros_like(s)), torch.where(in_pair, ds, torch.zeros_like(ds))
-    e2 = r.new_zeros(n).index_add(0, dst, -0.5 * c6 * s * g)
-    de_dr = -0.5 * c6 * (ds * g + s * dg)
-    de_dc6 = -0.5 * s * g
-    dcn = (r.new_zeros(n).index_add(0, dst, de_dc6 * dc6m[dst, src])
-           .index_add(0, src, de_dc6 * dc6n[dst, src]))
-    grad = (de_dr / r)[:, None] * vec
-    e3 = torch.zeros_like(e2)
+    cutoff = term.cutoff_triple / b
     s9 = float(term.s9)
+    sel = [dst.new_zeros(0)]
+    for e0, e1 in blocks:
+        r, d, s, zi, zj = edges(e0, e1)
+        if dense:
+            c6, dc6_d, dc6_s = c6m[d, s], dc6m[d, s], dc6n[d, s]
+        else:
+            fd, gs = f[d], g[s]
+            c6, dc6_d, dc6_s = (fd * gs).sum(1), (df[d] * gs).sum(1), (fd * dg[s]).sum(1)
+        rr = 3.0 * term.r4r2[zi] * term.r4r2[zj]
+        t, dt = _damped(term, r, term.pair_radius(zi, zj), rr)
+        if width > 0.0:
+            sw, ds = _switch_slope(r, term.cutoff_pair / b, width)
+        else:
+            sw, ds = torch.ones_like(r), torch.zeros_like(r)
+        in_pair = r <= term.cutoff_pair / b
+        sw, ds = torch.where(in_pair, sw, torch.zeros_like(sw)), torch.where(in_pair, ds, torch.zeros_like(ds))
+        e2.index_add_(0, d, -0.5 * c6 * sw * t)
+        de_dc6 = -0.5 * sw * t
+        dcn.index_add_(0, d, de_dc6 * dc6_d).index_add_(0, s, de_dc6 * dc6_s)
+        coef[e0:e1] = -0.5 * c6 * (ds * t + sw * dt) / r
+        if s9 != 0.0:
+            sel.append(torch.nonzero(r <= cutoff).squeeze(1) + e0)
+    e3 = torch.zeros_like(e2)
     if s9 != 0.0:
-        cutoff = term.cutoff_triple / b
-        sel = torch.nonzero(r <= cutoff).squeeze(1)
-        # small tiles: a center pairs only its neighbors of larger index, which fill large tiles poorly
-        plan = Plan(data.edge_index[:, sel], n, tile=DIRECT_TILE if molecules(data) else CELL_TILE)
-        rows = sel[plan.order]
-        e3, g3, dcn3 = three_body_direct(z, plan, vec[rows].contiguous(), r[rows].contiguous(), c6m, dc6m, dc6n,
-                                         term.rs9 * term.rvdw, s9, (term.alp + 2.0) / 3.0, cutoff,
-                                         term.switch_width_triple / b, n)
-        grad.index_add_(0, rows, g3)
-        dcn = dcn + dcn3
+        sel = torch.cat(sel)
+        if dense and dense_lanes_apply(n):
+            from .atm_lanes import direct
+            vec = vectors(sel)
+            e3, g3, g6 = direct(z, data.edge_index[:, sel], vec / b, c6m, term.rs9 * term.rvdw, s9,
+                                (term.alp + 2.0) / 3.0, cutoff, term.switch_width_triple / b, n)
+            scatter(vec, dst[sel], src[sel], g3)
+            dcn = dcn + (g6 * dc6m).sum(1) + (g6 * dc6n).sum(0)
+        elif lanes_apply(n):
+            # the lanes on the factor rows: the gradients in f and g carry the C6 slopes, no (N, N) array
+            from .atm_lanes import direct_factors
+            vec = vectors(sel)
+            e3, g3, g_f, g_g = direct_factors(z, data.edge_index[:, sel], vec / b, f, g, term.rs9 * term.rvdw, s9,
+                                              (term.alp + 2.0) / 3.0, cutoff, term.switch_width_triple / b, n)
+            scatter(vec, dst[sel], src[sel], g3)
+            dcn = dcn + (g_f * df).sum(1) + (g_g * dg).sum(1)
+        else:
+            # small tiles: a center pairs only its neighbors of larger index, which fill large tiles poorly
+            plan = Plan(data.edge_index[:, sel], n, tile=DIRECT_TILE if molecules(data) else CELL_TILE)
+            rows = sel[plan.order]
+            vec_a = vectors(rows)
+            vec = (vec_a / b).contiguous()
+            e3, g3, dcn3 = three_body_direct(z, plan, vec, torch.linalg.norm(vec, dim=-1).contiguous(), c6m, dc6m,
+                                             dc6n, term.rs9 * term.rvdw, s9, (term.alp + 2.0) / 3.0, cutoff,
+                                             term.switch_width_triple / b, n)
+            scatter(vec_a, dst[rows], src[rows], g3)
+            dcn = dcn + dcn3
     # the coordination-number chain, then Angstrom and eV
-    grad = grad + (dcn[dst] * dcount / r)[:, None] * vec
-    grad = grad * (hartree / b)
-    forces = vec.new_zeros((n, 3)).index_add(0, dst, -grad).index_add(0, src, grad)
-    strain = vec.new_zeros((data.num_graphs, 3, 3)).index_add(0, batch[dst], vec_a[:, :, None] * grad[:, None, :])
+    for e0, e1 in blocks:
+        d, s = dst[e0:e1], src[e0:e1]
+        vec = vectors(slice(e0, e1))
+        scatter(vec, d, s, ((coef[e0:e1] + dcn[d] * cn_slope[e0:e1]) / b)[:, None] * vec)
     strain = 0.5 * (strain + strain.transpose(1, 2))
     node = (e2 + e3) * hartree
-    energies = vec.new_zeros((data.num_graphs, 3)).index_add(
+    energies = forces.new_zeros((data.num_graphs, 3)).index_add(
         0, batch, torch.stack([node, e2 * hartree, e3 * hartree], dim=1))
-    features = torch.stack([cn, c6m.diagonal()], dim=1)
-    dtype, pdtype = data.model_dtype, data.pos.dtype
-    return (node.to(dtype), energies.to(dtype), features.to(dtype), forces.to(pdtype), strain.to(pdtype))
+    features = torch.stack([cn, c6m.diagonal() if dense else (f * g).sum(1)], dim=1)
+    mdtype, pdtype = data.model_dtype, data.pos.dtype
+    return (node.to(mdtype), energies.to(mdtype), features.to(mdtype), forces.to(pdtype), strain.to(pdtype))
 
 
 def molecules(data) -> bool:

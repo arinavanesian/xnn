@@ -99,11 +99,15 @@ class _MultilinearGrad(torch.autograd.Function):
     """The adjoints of a block, differentiable once more through :meth:`MultilinearBlock.second`."""
 
     @staticmethod
-    def forward(ctx, block, needs: List[bool], grad_out: Tensor, *ops: Tensor):
+    def forward(block, needs: List[bool], grad_out: Tensor, *ops: Tensor):
+        return tuple(a for a in block.adjoints(grad_out, list(ops), needs) if a is not None)
+
+    @staticmethod
+    def setup_context(ctx, inputs, output):
+        block, needs, grad_out, *ops = inputs
         ctx.block, ctx.needs = block, needs
         ctx.set_materialize_grads(False)
         ctx.save_for_backward(grad_out, *ops)
-        return tuple(a for a in block.adjoints(grad_out, list(ops), needs) if a is not None)
 
     @staticmethod
     def backward(ctx, *cotangents: Optional[Tensor]):
@@ -119,12 +123,17 @@ class _Multilinear(torch.autograd.Function):
     """A block evaluated without recording; it saves its operands only."""
 
     @staticmethod
-    def forward(ctx, block, *ops: Tensor) -> Tensor:
+    def forward(block, *ops: Tensor) -> Tensor:
+        return block.value(list(ops))
+
+    @staticmethod
+    def setup_context(ctx, inputs, output):
+        # the separate setup lets functorch transforms (vjp, grad) run through the block
+        block, *ops = inputs
         ctx.block = block
         ctx.nodes = _nodes(ops)
         ctx.set_materialize_grads(False)
         ctx.save_for_backward(*ops)
-        return block.value(list(ops))
 
     @staticmethod
     def backward(ctx, grad_out: Optional[Tensor]):

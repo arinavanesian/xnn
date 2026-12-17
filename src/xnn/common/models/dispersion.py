@@ -21,12 +21,13 @@ peel the wrapper off through the same interface.
 # annotations of the scripted functions at compile time.
 import math
 from dataclasses import replace
-from typing import Dict, Optional
+from typing import Callable, Dict, Optional, Tuple
 
 import torch
 from torch import Tensor, nn
 
 from ..data import AtomicGraph
+from ..data.atomic_data import _EdgeVectors
 from .base import InteratomicPotential
 from .ops import build_triplets, scatter_sum, segment_sum, structure_sum
 
@@ -647,6 +648,93 @@ def three_body_energy_chunked(z: Tensor, edge_index: Tensor, edge_vec: Tensor, r
     return energy
 
 
+#: Edges per recompute block of the coordination numbers and the two-body term of D3 and D4 (their
+#: ``recompute_pairs`` option).
+PAIR_BLOCK = 1 << 20
+#: Edges from which those recompute blocks apply (a dense 600-atom water cell with the default cutoffs): below,
+#: the plain pass holds at most a few GB and is a few percent faster.
+PAIR_BLOCKS_FROM = 1 << 23
+#: Edges from which the D3 recompute blocks form their edge vectors from the positions, cells and image shifts
+#: instead of taking them from the graph (a dense water cell of about 2500 atoms with the default cutoffs): about
+#: half the memory of an evaluation or a training step, a few percent slower at that size and faster from about
+#: 10^8 edges.
+GEOMETRY_BLOCKS_FROM = 1 << 25
+
+#: The geometry the recompute blocks form their edge vectors from: positions ``(N, 3)`` and cells ``(B, 3, 3)`` in
+#: the geometry dtype (an empty cell for molecules) and the integer image shift of every edge ``(E, 3)`` (empty for
+#: molecules).
+EdgeGeometry = Tuple[Tensor, Tensor, Tensor]
+
+
+def edge_geometry_vectors(pos: Tensor, cell: Tensor, edge_index: Tensor, cell_shifts: Tensor, batch: Tensor,
+                          dtype: torch.dtype) -> Tensor:
+    """The vectors ``pos[dst] - pos[src] + cell_shifts @ cell`` of the edges ``edge_index``, formed as
+    :meth:`~xnn.common.data.AtomicGraph.edge_vectors` forms them (in the geometry dtype, then ``dtype``); for one
+    structure its backward keeps the integer shifts only."""
+    if cell.numel() > 0 and cell.shape[0] == 1:
+        return _EdgeVectors.apply(pos, cell[0], edge_index, cell_shifts, dtype)
+    vec = pos.index_select(0, edge_index[1]) - pos.index_select(0, edge_index[0])
+    if cell.numel() > 0:
+        cell_per_edge = cell.index_select(0, batch.index_select(0, edge_index[0]))
+        vec = vec + torch.einsum("ei,eij->ej", cell_shifts.to(vec.dtype), cell_per_edge)
+    return vec.to(dtype)
+
+
+def geometry_lengths(geometry: EdgeGeometry, edge_index: Tensor, batch: Tensor, dtype: torch.dtype,
+                     unit: float) -> Tensor:
+    """The edge lengths (in ``unit``) without autograd, formed in blocks of :data:`PAIR_BLOCK` edges."""
+    pos, cell, shifts = geometry
+    n_edges = int(edge_index.shape[1])
+    r = torch.empty(n_edges, dtype=dtype, device=pos.device)
+    with torch.no_grad():
+        for e0 in range(0, n_edges, PAIR_BLOCK):
+            e1 = min(e0 + PAIR_BLOCK, n_edges)
+            sh = shifts[e0:e1] if shifts.numel() > 0 else shifts
+            vec = edge_geometry_vectors(pos, cell, edge_index[:, e0:e1], sh, batch, dtype)
+            r[e0:e1] = torch.linalg.norm(vec / unit, dim=-1)
+    return r
+
+
+def geometry_subset(geometry: EdgeGeometry, edge_index: Tensor, rows: Tensor, batch: Tensor, dtype: torch.dtype,
+                    unit: float) -> Tuple[Tensor, Tensor, Tensor]:
+    """The edges ``rows`` (a mask or indices) with their vectors and lengths in ``unit``, differentiable in the
+    geometry: ``(edge_index[:, rows], vectors, lengths)``."""
+    pos, cell, shifts = geometry
+    if rows.dtype == torch.bool:
+        rows = torch.nonzero(rows).squeeze(1)
+    ei = edge_index[:, rows]
+    vec = edge_geometry_vectors(pos, cell, ei, shifts[rows] if shifts.numel() > 0 else shifts, batch, dtype) / unit
+    return ei, vec, torch.linalg.norm(vec, dim=-1)
+
+
+def pair_block_sum(fn: Callable[..., Tensor], out: Tensor, edge_index: Tensor, r: Tensor,
+                   geometry: Optional[EdgeGeometry], batch: Optional[Tensor], unit: float, *atom_inputs: Tensor,
+                   chunk: Optional[int] = None) -> Tensor:
+    """``out + sum`` over recompute blocks of ``chunk`` (default :data:`PAIR_BLOCK`) edges of
+    ``fn(edge_index, lengths, *atom_inputs)`` for each block. The lengths are the block's slice of ``r``, or, with
+    ``geometry``, formed inside the block from the positions, cells and image shifts, so that no per-edge array is
+    kept for the backward passes."""
+    from .recompute import recompute
+    chunk = PAIR_BLOCK if chunk is None else chunk
+    n_edges = int(edge_index.shape[1])
+    dtype = out.dtype
+    for e0 in range(0, n_edges, chunk):
+        e1 = min(e0 + chunk, n_edges)
+        ei = edge_index[:, e0:e1]
+        if geometry is None:
+            out = out + recompute(fn, ei, r[e0:e1], *atom_inputs)
+            continue
+        pos, cell, shifts = geometry
+        assert batch is not None
+
+        def block(ei_, sh, p, c, *rest):
+            vec = edge_geometry_vectors(p, c, ei_, sh, batch, dtype) / unit
+            return fn(ei_, torch.linalg.norm(vec, dim=-1), *rest)
+
+        out = out + recompute(block, ei, shifts[e0:e1] if shifts.numel() > 0 else shifts, pos, cell, *atom_inputs)
+    return out
+
+
 def auto_triplet_chunk(like: Tensor) -> int:
     """Triplets per recompute block from the free device memory.
 
@@ -753,13 +841,24 @@ class DispersionCorrection(InteratomicPotential):
         """Switch the term's fast paths on or off for one evaluation."""
         from .fast import FastPathModule, select
         if isinstance(self.term, FastPathModule):
-            from .dispersion_fast import AUTO_POLICY, AUTO_POLICY_CPU_KERNELS
+            from .dispersion_fast import AUTO_POLICY, AUTO_POLICY_CPU_KERNELS, AUTO_POLICY_LANES, lanes_apply
             policy = AUTO_POLICY
             kernels = getattr(self.term, "cpu_kernels_apply", None)
-            if data.pos.device.type == "cpu" and kernels is not None and kernels(int(data.atomic_numbers.shape[0])):
+            n = int(data.atomic_numbers.shape[0])
+            if data.pos.device.type == "cpu" and kernels is not None and kernels(n):
                 policy = AUTO_POLICY_CPU_KERNELS
+            elif data.pos.device.type == "cpu" and self._three_body_on() and lanes_apply(n):
+                policy = AUTO_POLICY_LANES
             select([self.term], self.use_fast, policy, data.pos.device, data.model_dtype,
                    int(data.edge_index.shape[1]))
+
+    @torch.jit.unused
+    def _three_body_on(self) -> bool:
+        """Whether the term has a three-body term with a fixed scale (``s9`` nonzero, not trained)."""
+        s9 = getattr(self.term, "s9", None)
+        if s9 is None or (isinstance(s9, Tensor) and s9.requires_grad):
+            return False
+        return float(s9) != 0.0
 
     @torch.jit.unused
     def forms_forces(self, data: AtomicGraph) -> bool:
@@ -873,11 +972,28 @@ def evaluate_on_graph(term: nn.Module, data: AtomicGraph) -> Dict[str, Tensor]:
     charge = getattr(data, "total_charge", None)
     if charge is None:
         charge = torch.zeros(b, dtype=dtype, device=device)
-    out = term.evaluate(data.atomic_numbers, pos, data.edge_index,
-                        data.edge_vectors(), data.batch, b, cell, pbc, charge.to(dtype))
+    geometry = graph_geometry(term, data)
+    if geometry is None:
+        out = term.evaluate(data.atomic_numbers, pos, data.edge_index,
+                            data.edge_vectors(), data.batch, b, cell, pbc, charge.to(dtype))
+    else:
+        # the term's recompute blocks form the edge vectors from the geometry
+        out = term.evaluate(data.atomic_numbers, pos, data.edge_index, pos.new_zeros((0, 3)), data.batch, b,
+                            cell, pbc, charge.to(dtype), geometry=geometry)
     out["energy"] = structure_sum(out["node_energy"], data.batch, b,
                                   keep_dtype=bool(getattr(term, "pure_float32", False)))
     return out
+
+
+def graph_geometry(term: nn.Module, data: AtomicGraph) -> Optional[EdgeGeometry]:
+    """The :data:`EdgeGeometry` of a graph when ``term.uses_geometry`` takes it for this graph, else ``None``."""
+    uses = getattr(term, "uses_geometry", None)
+    n_edges = int(data.edge_index.shape[1])
+    if uses is None or not uses(n_edges, int(data.pos.shape[0]), data.pos.is_cuda):
+        return None
+    if data.cell is None:
+        return data.pos, data.pos.new_zeros(0), data.edge_index.new_zeros(0)
+    return data.pos, data.cell.to(data.pos.dtype), data.cell_shifts
 
 
 def options_from_extra(extra: dict, keys) -> dict:

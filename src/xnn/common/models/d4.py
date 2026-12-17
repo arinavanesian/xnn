@@ -98,6 +98,8 @@ from .constants import ExactFloat64Constants, register_constant
 from .dispersion import (
     BOHR,
     HARTREE,
+    PAIR_BLOCK,
+    PAIR_BLOCKS_FROM,
     DispersionCorrection,
     edge_cell_shifts,
     evaluate_on_graph,
@@ -332,11 +334,12 @@ class DFTD4(ExactFloat64Constants, nn.Module, FastPathModule):
         re-evaluating each block once per order of differentiation. Eager
         only; TorchScript uses the plain chunk loop.
     recompute_pairs : bool, optional
-        Evaluate the two-body term in recompute blocks of edges, by default
+        Evaluate the two-body term in recompute blocks of edges, and above
+        :data:`~xnn.common.models.dispersion.PAIR_BLOCKS_FROM` edges the coordination numbers too, by default
         ``True``: the per-edge ``(E, 23)`` polarizability products of the
         Casimir-Polder C6 (about 1.5 kB per edge when retained for the
         backward pass, 14 million edges at 20 000 atoms with a 12 A cutoff)
-        are then transient. Eager only.
+        and the counting intermediates are then transient. Eager only.
     triplet_chunk : int or None, optional
         Triplets per three-body recompute block; ``None`` (default) sizes it
         from the free device memory (2^20 to 2^24). Larger blocks amortize
@@ -576,6 +579,11 @@ class DFTD4(ExactFloat64Constants, nn.Module, FastPathModule):
             The plain CN of the charge model, softly capped at 8, shape
             ``(N,)`` (edges within ``cutoff_eeq_cn``).
         """
+        sums = self._coordination_sums(z, edge_index, r, n_atoms)
+        return sums[0], self._eeq_cap(sums[1])
+
+    def _coordination_sums(self, z: Tensor, edge_index: Tensor, r: Tensor, n_atoms: int) -> Tensor:
+        """The edge sums of :meth:`coordination_numbers`: the D4 CN and the uncapped EEQ CN, ``(2, N)``."""
         src, dst = edge_index[0], edge_index[1]
         zi, zj = z[dst], z[src]
         rc = self.rcov[zi] + self.rcov[zj]
@@ -587,10 +595,42 @@ class DFTD4(ExactFloat64Constants, nn.Module, FastPathModule):
         in_eeq = r <= self.cutoff_eeq_cn / self.bohr
         cn_raw = scatter_sum(torch.where(in_eeq, count, torch.zeros_like(count)),
                              dst, n_atoms)
-        # soft cap (upstream ``log_cn_cut``): cn' = log(1 + e^max) - log(1 + e^(max - cn))
-        cn_eeq = (math.log(1.0 + math.exp(self.eeq_cn_max))
-                  - torch.log(1.0 + torch.exp(self.eeq_cn_max - cn_raw)))
-        return cn_d4, cn_eeq
+        return torch.stack([cn_d4, cn_raw])
+
+    def _eeq_cap(self, cn_raw: Tensor) -> Tensor:
+        """The soft cap of the EEQ CN (upstream ``log_cn_cut``): ``log(1 + e^max) - log(1 + e^(max - cn))``."""
+        return (math.log(1.0 + math.exp(self.eeq_cn_max))
+                - torch.log(1.0 + torch.exp(self.eeq_cn_max - cn_raw)))
+
+    @torch.jit.unused
+    def _coordination_blocks(self, z: Tensor, edge_index: Tensor, r: Tensor, n_atoms: int) -> Tuple[Tensor, Tensor]:
+        """:meth:`coordination_numbers` with the edge sums in recompute blocks of
+        :data:`~xnn.common.models.dispersion.PAIR_BLOCK` edges, with the analytic slope of the counts."""
+        from .recompute import recompute
+
+        def grad_block(go, ei, r_):
+            zi, zj = z[ei[1]], z[ei[0]]
+            rc = self.rcov[zi] + self.rcov[zj]
+            # slope of the error-function count (1 + erf(-k0 (r - rc) / rc)) / 2
+            u = self.kcn * (r_ - rc) / rc
+            slope = -self.kcn / (math.sqrt(math.pi) * rc) * torch.exp(-u * u)
+            en_factor = self.k4 * torch.exp(-((self.en[zi] - self.en[zj]).abs() + self.k5) ** 2 / self.k6)
+            zero = torch.zeros_like(r_)
+            g = (torch.where(r_ <= self.cutoff_cn / self.bohr, go[0][ei[1]] * en_factor, zero)
+                 + torch.where(r_ <= self.cutoff_eeq_cn / self.bohr, go[1][ei[1]], zero))
+            return None, g * slope
+
+        sums = torch.zeros((2, n_atoms), dtype=r.dtype, device=r.device)
+        for e0 in range(0, int(r.shape[0]), PAIR_BLOCK):
+            e1 = min(e0 + PAIR_BLOCK, int(r.shape[0]))
+            sums = sums + recompute(lambda ei, r_: self._coordination_sums(z, ei, r_, n_atoms),
+                                    edge_index[:, e0:e1], r[e0:e1], grad_fn=grad_block)
+        return sums[0], self._eeq_cap(sums[1])
+
+    @torch.jit.unused
+    def _pair_blocks(self, n_edges: int) -> bool:
+        """Whether the coordination numbers run in recompute blocks of edges."""
+        return self.recompute_pairs and n_edges > PAIR_BLOCKS_FROM
 
     def _coulomb_matrix_molecular(self, z: Tensor, pos: Tensor) -> Tensor:
         """EEQ interaction matrix ``A`` of an isolated structure (paper eq 12).
@@ -729,11 +769,12 @@ class DFTD4(ExactFloat64Constants, nn.Module, FastPathModule):
     def fast_supported(self, device: torch.device, dtype: torch.dtype) -> bool:
         """The fast paths (:mod:`~xnn.common.models.dispersion_fast`) run on CUDA; on CPUs the
         two- and three-body terms run on C++ kernels where they build, else the three-body term
-        on compiled tiles where ``torch.compile`` produces code."""
+        on lane kernels or compiled tiles where those build."""
         if device.type == "cpu":
+            from ..cpu_kernels import available as lanes
             from .dispersion_fast import cpu
             from .dispersion_fast.atm_cpu import available
-            return dtype in (torch.float32, torch.float64) and (cpu.available() or available())
+            return dtype in (torch.float32, torch.float64) and (cpu.available() or lanes() or available())
         from .dispersion_fast import supported
         return supported(device, dtype)
 
@@ -759,8 +800,9 @@ class DFTD4(ExactFloat64Constants, nn.Module, FastPathModule):
         """Whether :meth:`evaluate_direct` serves ``data`` on a CPU for the setting ``use_fast``: no EEQ reuse
         between calls, and the optional C++ kernels are on and apply (:meth:`_cpp_direct`), or the PyTorch
         path of :mod:`~xnn.common.models.dispersion_fast.d4_direct` does (no trained parameter; molecules of
-        its dense path at every size, else with a three-body term compiled tiles, at most ``MAX_DENSE_ATOMS``
-        atoms and for ``"auto"`` the edge count from which they pay off)."""
+        its dense path at every size, else with a three-body term the CPU lane kernels at any size or the
+        compiled tiles up to ``MAX_DENSE_ATOMS`` atoms, and for ``"auto"`` the edge count from which they pay
+        off)."""
         if self.__dict__.get("_eeq_reuse") is not None:
             return False
         n = int(data.atomic_numbers.shape[0])
@@ -770,10 +812,11 @@ class DFTD4(ExactFloat64Constants, nn.Module, FastPathModule):
             return False
         if float(self.s9) == 0.0 or _d4_direct().dense_applies(self, data):
             return True
-        from .dispersion_fast import AUTO_POLICY
+        from .dispersion_fast import AUTO_POLICY, lanes_apply
         from .dispersion_fast.atm_cpu import available
         from .dispersion_fast.cpu import MAX_DENSE_ATOMS
-        if n > MAX_DENSE_ATOMS or not available():
+        # the lanes take any size (on the C6 factor rows above their dense buffers); the tiles read (N, N) arrays
+        if not lanes_apply(n) and (n > MAX_DENSE_ATOMS or not available()):
             return False
         return use_fast is True or AUTO_POLICY.decide(data.pos.device, data.model_dtype,
                                                        int(data.edge_index.shape[1]))
@@ -841,13 +884,29 @@ class DFTD4(ExactFloat64Constants, nn.Module, FastPathModule):
         return cpu.d4_terms(self, z, edge_index, edge_vec, batch, cn, q)
 
     @torch.jit.unused
-    def _fast_three_body_allowed(self, cuda: bool) -> bool:
+    def _fast_three_body_allowed(self, cuda: bool, n_atoms: int = 0) -> bool:
         """Whether the fast ATM term applies: fixed damping parameters (no gradient
-        to them) and, on a CPU, not a training step. The Triton kernels give the second
-        derivatives of a force loss; the compiled CPU tiles are differentiable once."""
-        if not cuda and self.training and torch.is_grad_enabled():
+        to them) and, in a training step on a CPU, the lane kernels. Those and the
+        Triton kernels give the second derivatives of a force loss; the compiled CPU
+        tiles are differentiable once."""
+        if any(t.requires_grad for t in (self.s9, self.a1, self.a2)):
             return False
-        return not any(t.requires_grad for t in (self.s9, self.a1, self.a2))
+        if cuda or self._lanes_apply(n_atoms):
+            return True
+        return not (self.training and torch.is_grad_enabled()) and self._tiles_available()
+
+    @torch.jit.unused
+    def _lanes_apply(self, n_atoms: int) -> bool:
+        """Whether the CPU lane kernels of :mod:`~xnn.common.models.dispersion_fast.atm_lanes`
+        take the ATM term of ``n_atoms`` atoms."""
+        from .dispersion_fast import lanes_apply
+        return lanes_apply(n_atoms)
+
+    @torch.jit.unused
+    def _tiles_available(self) -> bool:
+        """Whether the compiled CPU tiles of :mod:`~xnn.common.models.dispersion_fast.atm_cpu` build here."""
+        from .dispersion_fast.atm_cpu import available
+        return available()
 
     def select_regime(self, n_atoms: int, periodic: bool) -> str:
         """Resolve ``"auto"`` to ``"dense"`` or ``"large"`` for one structure."""
@@ -917,7 +976,7 @@ class DFTD4(ExactFloat64Constants, nn.Module, FastPathModule):
 
     @torch.jit.unused
     def _two_body_chunked(self, z: Tensor, edge_index: Tensor, r: Tensor, alpha_iw: Tensor,
-                          n_atoms: int, chunk: int = 1 << 20) -> Tensor:
+                          n_atoms: int, chunk: int = PAIR_BLOCK) -> Tensor:
         """:meth:`two_body_energy` in recompute blocks of ``chunk`` edges (eager only)."""
         from .recompute import recompute
         energy = torch.zeros(n_atoms, dtype=r.dtype, device=r.device)
@@ -952,6 +1011,22 @@ class DFTD4(ExactFloat64Constants, nn.Module, FastPathModule):
                                      self.switch_width_triple / self.bohr, n_atoms)
 
     @torch.jit.unused
+    def _three_body_kernels(self, z: Tensor, edge_index: Tensor, edge_vec: Tensor, alpha_neutral: Tensor,
+                            n_atoms: int) -> Tensor:
+        """The ATM term with the Triton kernels of :mod:`~xnn.common.models.dispersion_fast.atm`
+        (on a CPU their lane twins), the pair C6 from per-atom factors."""
+        from .dispersion_fast.atm import ATMConstants, atm_energy
+        # C6_AB = (3 / pi) sum_w cp_w alpha_A(iw) alpha_B(iw) = <f_A, f_B>
+        feat = alpha_neutral * torch.sqrt((3.0 / math.pi) * self.cp_weights)
+        species, spec = torch.unique(z, return_inverse=True)
+        rho = (3.0 ** 0.25) * torch.sqrt(self.r4r2[species])
+        table = (self.a1 * rho[:, None] * rho[None, :] + self.a2).detach()
+        consts = ATMConstants(spec.to(torch.int32).contiguous(), table, float(self.s9),
+                              self.alp / 3.0, self.cutoff_triple / self.bohr,
+                              self.switch_width_triple / self.bohr)
+        return atm_energy(edge_index, edge_vec, feat, feat, consts, n_atoms)
+
+    @torch.jit.unused
     def _three_body_chunked(self, z: Tensor, pos: Tensor, edge_index: Tensor, edge_vec: Tensor,
                             r: Tensor, alpha_neutral: Tensor, cell: Tensor, batch: Tensor,
                             n_atoms: int) -> Tensor:
@@ -975,16 +1050,7 @@ class DFTD4(ExactFloat64Constants, nn.Module, FastPathModule):
                                              chunk=self.triplet_chunk, triplet_cache=cache)
 
         if self.fast_active and pos.is_cuda and self._fast_three_body_allowed(True):
-            from .dispersion_fast.atm import ATMConstants, atm_energy
-            # C6_AB = (3 / pi) sum_w cp_w alpha_A(iw) alpha_B(iw) = <f_A, f_B>
-            feat = alpha_neutral * torch.sqrt((3.0 / math.pi) * self.cp_weights)
-            species, spec = torch.unique(z, return_inverse=True)
-            rho = (3.0 ** 0.25) * torch.sqrt(self.r4r2[species])
-            table = (self.a1 * rho[:, None] * rho[None, :] + self.a2).detach()
-            consts = ATMConstants(spec.to(torch.int32).contiguous(), table, float(self.s9),
-                                  self.alp / 3.0, self.cutoff_triple / self.bohr,
-                                  self.switch_width_triple / self.bohr)
-            return atm_energy(edge_index, edge_vec, feat, feat, consts, n_atoms)
+            return self._three_body_kernels(z, edge_index, edge_vec, alpha_neutral, n_atoms)
         alpha_a = (3.0 / math.pi) * alpha_neutral * self.cp_weights
         c6_edge = (alpha_a[edge_index[1]] * alpha_neutral[edge_index[0]]).sum(-1)
         return reference(edge_vec, c6_edge, self.triplet_cache)
@@ -1214,7 +1280,13 @@ class DFTD4(ExactFloat64Constants, nn.Module, FastPathModule):
         vec_au = edge_vec / self.bohr
         r = torch.linalg.norm(vec_au, dim=-1)
 
-        cn_d4, cn_eeq = self.coordination_numbers(z, edge_index, r, n_atoms)
+        blocks = False
+        if not torch.jit.is_scripting():
+            blocks = self._pair_blocks(int(r.shape[0]))
+        if blocks:
+            cn_d4, cn_eeq = self._coordination_blocks(z, edge_index, r, n_atoms)
+        else:
+            cn_d4, cn_eeq = self.coordination_numbers(z, edge_index, r, n_atoms)
 
         charges: List[Tensor] = []
         in_eeq = r_all <= self.cutoff_eeq / self.bohr
@@ -1282,25 +1354,27 @@ class DFTD4(ExactFloat64Constants, nn.Module, FastPathModule):
             weights_neutral = self.reference_weights(z, cn_d4, torch.zeros_like(q))
             alpha_neutral = self.dynamic_polarizabilities(z, weights_neutral)
             in_triple = r <= self.cutoff_triple / self.bohr
+            ei_t, vec_t, r_t = edge_index[:, in_triple], vec_au[in_triple], r[in_triple]
             cpu_tiles = False
+            lanes = False
             if not torch.jit.is_scripting():
-                cpu_tiles = (self.fast_active and not z.is_cuda and n_atoms <= 20000
-                             and self._fast_three_body_allowed(False))
-            if cpu_tiles:
+                fast3 = self.fast_active and not z.is_cuda and self._fast_three_body_allowed(False, n_atoms)
+                lanes = fast3 and self._lanes_apply(n_atoms)
+                cpu_tiles = fast3 and not lanes and n_atoms <= 20000
+            if lanes:
+                e3 = self._three_body_kernels(z, ei_t, vec_t, alpha_neutral, n_atoms)
+            elif cpu_tiles:
                 c6_neutral = (3.0 / math.pi) * (alpha_neutral * self.cp_weights) @ alpha_neutral.t()
-                e3 = self._three_body_cpu(z, edge_index[:, in_triple], vec_au[in_triple], r[in_triple],
-                                          c6_neutral, n_atoms)
+                e3 = self._three_body_cpu(z, ei_t, vec_t, r_t, c6_neutral, n_atoms)
             elif self.checkpoint_triplets and not torch.jit.is_scripting():
-                e3 = self._three_body_chunked(z, pos_au, edge_index[:, in_triple], vec_au[in_triple],
-                                              r[in_triple], alpha_neutral, cell / self.bohr, batch,
+                e3 = self._three_body_chunked(z, pos_au, ei_t, vec_t, r_t, alpha_neutral, cell / self.bohr, batch,
                                               n_atoms)
             else:
                 if n_atoms > 20000:
                     raise ValueError("the scripted D4 three-body term needs the dense C6 "
                                      "matrix (more than 20000 atoms); set s9 = 0")
                 c6_neutral = (3.0 / math.pi) * (alpha_neutral * self.cp_weights) @ alpha_neutral.t()
-                e3 = three_body_energy(z, edge_index[:, in_triple], vec_au[in_triple],
-                                       r[in_triple], c6_neutral, self.pair_radius_table(),
+                e3 = three_body_energy(z, ei_t, vec_t, r_t, c6_neutral, self.pair_radius_table(),
                                        self.s9, self.alp / 3.0, self.cutoff_triple / self.bohr,
                                        self.switch_width_triple / self.bohr, n_atoms)
             node_energy = node_energy + e3

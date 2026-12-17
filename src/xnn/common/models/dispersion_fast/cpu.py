@@ -37,8 +37,9 @@ from torch import Tensor
 
 from ..cpu_extension import load
 
-#: Atom count up to which the three-body term runs here: it reads the pair C6 and their derivatives
-#: from dense ``(N, N)`` arrays (four of them, 2 GB at this size).
+#: Atom count up to which the three-body term runs here, and the compiled tiles and the direct paths' two-body
+#: sums: they read the pair C6 and their derivatives from dense ``(N, N)`` arrays (four of them, 2 GB at this
+#: size). Above it the direct paths form the C6 per edge and take the lanes on the C6 factor rows.
 MAX_DENSE_ATOMS = 8192
 
 _DAMPINGS = {"bj": 0, "zero": 1, "mzero": 2, "op": 3}

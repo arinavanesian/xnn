@@ -82,7 +82,7 @@ choice, the defaults reproduce ``s-dftd3`` exactly.
 # NOTE: no ``from __future__ import annotations`` -- TorchScript resolves the
 # annotations of the exported methods at compile time.
 import os
-from typing import Dict, Optional
+from typing import Dict, Optional, Tuple
 
 import numpy as np
 import torch
@@ -92,11 +92,16 @@ from . import cpu_extension
 from .constants import ExactFloat64Constants, register_constant
 from .dispersion import (
     BOHR,
+    GEOMETRY_BLOCKS_FROM,
     HARTREE,
+    PAIR_BLOCKS_FROM,
     DispersionCorrection,
     evaluate_on_graph,
     gaussian_reference_weights,
+    geometry_lengths,
+    geometry_subset,
     options_from_extra,
+    pair_block_sum,
     switching_function,
     three_body_energy,
     three_body_energy_chunked,
@@ -529,6 +534,18 @@ class DFTD3(ExactFloat64Constants, nn.Module, FastPathModule):
     triplet_chunk : int or None, optional
         Triplets per recompute block; ``None`` (default) sizes it from the
         free device memory.
+    recompute_pairs : bool, optional
+        Above :data:`~xnn.common.models.dispersion.PAIR_BLOCKS_FROM` edges,
+        evaluate the coordination numbers and the two-body term in recompute
+        blocks of edges, by default ``True``: their per-edge intermediates
+        (about 45 numbers per edge in an evaluation, 90 in a training step)
+        are then transient, at the cost of evaluating each block once more
+        per order of differentiation. The two-body blocks need fixed damping
+        parameters (not ``trainable``); with them, and above
+        :data:`~xnn.common.models.dispersion.GEOMETRY_BLOCKS_FROM` edges, the
+        blocks also form their edge vectors from the positions, cells and
+        image shifts, so no per-edge vectors or their gradients are kept.
+        Eager only.
     references : str, optional
         Set of reference systems: ``"2024"`` (default, the current reference
         code: Fr-Pu re-parametrized with up to seven references, Am-Lr added)
@@ -572,6 +589,7 @@ class DFTD3(ExactFloat64Constants, nn.Module, FastPathModule):
     references: str
     checkpoint_triplets: bool
     triplet_chunk: Optional[int]
+    recompute_pairs: bool
     fast_active: bool
     pure_float32: bool
 
@@ -584,7 +602,8 @@ class DFTD3(ExactFloat64Constants, nn.Module, FastPathModule):
                  cutoff_cn: float = _CUTOFF_CN_AU * BOHR,
                  switch_width_pair: float = 0.0, switch_width_triple: float = 0.0,
                  trainable: bool = False, references: str = "2024",
-                 checkpoint_triplets: bool = True, triplet_chunk: Optional[int] = None):
+                 checkpoint_triplets: bool = True, triplet_chunk: Optional[int] = None,
+                 recompute_pairs: bool = True):
         super().__init__()
         # the fast paths (dispersion_fast) are chosen per evaluation by the
         # owning DispersionCorrection; off here, and always under TorchScript
@@ -592,6 +611,7 @@ class DFTD3(ExactFloat64Constants, nn.Module, FastPathModule):
         self.pure_float32 = False
         self.checkpoint_triplets = bool(checkpoint_triplets)
         self.triplet_chunk = triplet_chunk
+        self.recompute_pairs = bool(recompute_pairs)
         damping = damping.lower()
         if damping in ("rational", "d3bj"):
             damping = "bj"
@@ -728,6 +748,69 @@ class DFTD3(ExactFloat64Constants, nn.Module, FastPathModule):
 
     # evaluation
     @torch.jit.unused
+    def _pair_blocks(self, n_edges: int) -> bool:
+        """Whether the coordination numbers and the two-body term run in recompute blocks."""
+        return self.recompute_pairs and n_edges > PAIR_BLOCKS_FROM
+
+    @torch.jit.unused
+    def _coordination_blocks(self, z: Tensor, edge_index: Tensor, r: Tensor, n_atoms: int,
+                             geometry: Optional[Tuple[Tensor, Tensor, Tensor]], batch: Tensor) -> Tensor:
+        """:meth:`coordination_numbers` in recompute blocks of
+        :data:`~xnn.common.models.dispersion.PAIR_BLOCK` edges
+        (:func:`~xnn.common.models.dispersion.pair_block_sum`)."""
+        return pair_block_sum(lambda ei, r_: self.coordination_numbers(z, ei, r_, n_atoms), r.new_zeros(n_atoms),
+                              edge_index, r, geometry, batch, self.bohr)
+
+    @torch.jit.unused
+    def _two_body_blocks(self, z: Tensor, edge_index: Tensor, r: Tensor, weights: Tensor, vectors: Tensor,
+                         n_atoms: int, geometry: Optional[Tuple[Tensor, Tensor, Tensor]], batch: Tensor) -> Tensor:
+        """The two-body energy of the edges within ``cutoff_pair`` in recompute blocks of
+        :data:`~xnn.common.models.dispersion.PAIR_BLOCK` edges (fixed damping parameters: a block passes
+        gradients to its tensor inputs only)."""
+        cut = self.cutoff_pair / self.bohr
+
+        def block(ei, r_, w, v):
+            keep = torch.nonzero(r_ <= cut).squeeze(1)
+            ei, r_ = ei[:, keep], r_[keep]
+            return self.two_body_energy(z, ei, r_, self.pair_c6(z, w, v, ei[1], ei[0]), n_atoms)
+
+        return pair_block_sum(block, r.new_zeros(n_atoms), edge_index, r, geometry, batch, self.bohr, weights,
+                              vectors)
+
+    @torch.jit.unused
+    def _cpu_route(self, n_atoms: int, cuda: bool) -> bool:
+        """Whether the C++ kernels evaluate everything (differentiable once: not in a training step)."""
+        return (self.fast_active and not cuda and not (self.training and torch.is_grad_enabled())
+                and self.cpu_kernels_apply(n_atoms))
+
+    @torch.jit.unused
+    def uses_geometry(self, n_edges: int, n_atoms: int, cuda: bool) -> bool:
+        """Whether an evaluation forms its edge vectors inside the recompute blocks from the geometry
+        (``evaluate(..., geometry=...)``): from :data:`~xnn.common.models.dispersion.GEOMETRY_BLOCKS_FROM` edges, in
+        recompute blocks, with fixed damping, not on the C++ kernels."""
+        return (n_edges > GEOMETRY_BLOCKS_FROM and self._pair_blocks(n_edges) and self._fixed_damping()
+                and not self._cpu_route(n_atoms, cuda))
+
+    @torch.jit.unused
+    def _geometry_lengths(self, geometry: Optional[Tuple[Tensor, Tensor, Tensor]], edge_index: Tensor,
+                          batch: Tensor, dtype: torch.dtype) -> Tensor:
+        """The edge lengths in bohr without autograd (:func:`~xnn.common.models.dispersion.geometry_lengths`)."""
+        assert geometry is not None
+        return geometry_lengths(geometry, edge_index, batch, dtype, self.bohr)
+
+    @torch.jit.unused
+    def _geometry_subset(self, geometry: Optional[Tuple[Tensor, Tensor, Tensor]], edge_index: Tensor, rows: Tensor,
+                         batch: Tensor, dtype: torch.dtype) -> Tuple[Tensor, Tensor, Tensor]:
+        """The edges ``rows`` with their vectors and lengths in bohr, differentiable in the geometry."""
+        assert geometry is not None
+        return geometry_subset(geometry, edge_index, rows, batch, dtype, self.bohr)
+
+    @torch.jit.unused
+    def _fixed_damping(self) -> bool:
+        """Whether no damping parameter of the two-body term is trained."""
+        return not any(bool(getattr(self, k).requires_grad) for k in ("s6", "s8", "a1", "a2", "rs6", "rs8", "bet"))
+
+    @torch.jit.unused
     def _three_body_chunked(self, z: Tensor, edge_index: Tensor, edge_vec: Tensor, r: Tensor,
                             c6_mat: Tensor, n_atoms: int) -> Tensor:
         """Checkpointed ATM term (eager only), memory bounded by one block of centers."""
@@ -740,10 +823,12 @@ class DFTD3(ExactFloat64Constants, nn.Module, FastPathModule):
     @torch.jit.unused
     def fast_supported(self, device: torch.device, dtype: torch.dtype) -> bool:
         """The fast paths (:mod:`~xnn.common.models.dispersion_fast`) run on CUDA (Triton) and on
-        CPUs where the C++ kernels build or ``torch.compile`` produces code (compiled tiles)."""
+        CPUs where the C++ kernels or the lane kernels build or ``torch.compile`` produces code
+        (compiled tiles)."""
         if device.type == "cpu":
+            from ..cpu_kernels import available as lanes
             from .dispersion_fast.atm_cpu import available
-            return dtype in (torch.float32, torch.float64) and (_d3_cpu().available() or available())
+            return dtype in (torch.float32, torch.float64) and (_d3_cpu().available() or lanes() or available())
         from .dispersion_fast import supported
         return supported(device, dtype)
 
@@ -783,8 +868,9 @@ class DFTD3(ExactFloat64Constants, nn.Module, FastPathModule):
         """Whether :meth:`evaluate_direct` serves ``data`` on a CPU for the setting ``use_fast``: the
         optional C++ kernels where they are on and apply (:meth:`cpu_kernels_apply`), else the PyTorch
         path of :mod:`~xnn.common.models.dispersion_fast.d3_direct` (no trained parameter; molecules of
-        its dense path at every size, else with a three-body term compiled tiles and at most
-        ``MAX_DENSE_ATOMS`` atoms, and for ``"auto"`` the edge count from which they pay off)."""
+        its dense path at every size, else with a three-body term the CPU lane kernels at any size or the
+        compiled tiles up to ``MAX_DENSE_ATOMS`` atoms, and for ``"auto"`` the edge count from which they pay
+        off)."""
         n = int(data.atomic_numbers.shape[0])
         if self.cpu_kernels_apply(n):
             return True
@@ -793,10 +879,11 @@ class DFTD3(ExactFloat64Constants, nn.Module, FastPathModule):
         direct = _d3_direct()
         if float(self.s9) == 0.0 or direct.dense_applies(data, direct.DENSE_ATOMS):
             return True
-        from .dispersion_fast import AUTO_POLICY
+        from .dispersion_fast import AUTO_POLICY, lanes_apply
         from .dispersion_fast.atm_cpu import available
         from .dispersion_fast.cpu import MAX_DENSE_ATOMS
-        if n > MAX_DENSE_ATOMS or not available():
+        # the lanes take any size (on the C6 factor rows above their dense buffers); the tiles read (N, N) arrays
+        if not lanes_apply(n) and (n > MAX_DENSE_ATOMS or not available()):
             return False
         return use_fast is True or AUTO_POLICY.decide(data.pos.device, data.model_dtype,
                                                        int(data.edge_index.shape[1]))
@@ -827,13 +914,29 @@ class DFTD3(ExactFloat64Constants, nn.Module, FastPathModule):
         }
 
     @torch.jit.unused
-    def _fast_three_body_allowed(self, cuda: bool) -> bool:
+    def _fast_three_body_allowed(self, cuda: bool, n_atoms: int = 0) -> bool:
         """Whether the fast ATM term applies: a fixed ``s9`` (no gradient to it)
-        and, on a CPU, not a training step. The Triton kernels give the second
-        derivatives of a force loss; the compiled CPU tiles are differentiable once."""
-        if not cuda and self.training and torch.is_grad_enabled():
+        and, in a training step on a CPU, the lane kernels. Those and the Triton
+        kernels give the second derivatives of a force loss; the compiled CPU tiles
+        are differentiable once."""
+        if self.s9.requires_grad:
             return False
-        return not self.s9.requires_grad
+        if cuda or self._lanes_apply(n_atoms):
+            return True
+        return not (self.training and torch.is_grad_enabled()) and self._tiles_available()
+
+    @torch.jit.unused
+    def _lanes_apply(self, n_atoms: int) -> bool:
+        """Whether the CPU lane kernels of :mod:`~xnn.common.models.dispersion_fast.atm_lanes`
+        take the ATM term of ``n_atoms`` atoms."""
+        from .dispersion_fast import lanes_apply
+        return lanes_apply(n_atoms)
+
+    @torch.jit.unused
+    def _tiles_available(self) -> bool:
+        """Whether the compiled CPU tiles of :mod:`~xnn.common.models.dispersion_fast.atm_cpu` build here."""
+        from .dispersion_fast.atm_cpu import available
+        return available()
 
     @torch.jit.unused
     def _three_body_cpu(self, z: Tensor, edge_index: Tensor, edge_vec: Tensor, r: Tensor, c6_mat: Tensor,
@@ -848,7 +951,8 @@ class DFTD3(ExactFloat64Constants, nn.Module, FastPathModule):
     @torch.jit.unused
     def _three_body_fast(self, z: Tensor, weights: Tensor, vectors: Tensor, edge_index: Tensor,
                          edge_vec: Tensor, n_atoms: int) -> Tensor:
-        """The ATM term with the Triton kernels of :mod:`~xnn.common.models.dispersion_fast.atm`.
+        """The ATM term with the Triton kernels of :mod:`~xnn.common.models.dispersion_fast.atm`
+        (on a CPU their lane twins).
 
         The pair C6 ``W_i^T C6ref[Z_i, Z_j] W_j`` (eq 16) is ``<f_i, g_j>`` with
         ``f_i[s, b] = V[i, b, Z_s]`` over the species ``s`` present and
@@ -870,7 +974,8 @@ class DFTD3(ExactFloat64Constants, nn.Module, FastPathModule):
     @torch.jit.export
     def evaluate(self, atomic_numbers: Tensor, pos: Tensor, edge_index: Tensor,
                  edge_vec: Tensor, batch: Tensor, num_graphs: int,
-                 cell: Tensor, pbc: Tensor, total_charge: Tensor) -> Dict[str, Tensor]:
+                 cell: Tensor, pbc: Tensor, total_charge: Tensor,
+                 geometry: Optional[Tuple[Tensor, Tensor, Tensor]] = None) -> Dict[str, Tensor]:
         """Dispersion energy and D3 properties of a batch of structures.
 
         The TorchScript-compatible core shared by
@@ -879,7 +984,10 @@ class DFTD3(ExactFloat64Constants, nn.Module, FastPathModule):
         :meth:`~xnn.common.models.d4.DFTD4.evaluate` (D3 has no charge
         dependence, so ``cell``, ``pbc`` and ``total_charge`` are accepted
         and ignored -- periodicity enters through the edge list). Inputs in
-        Angstrom; the neighbor list must reach :attr:`cutoff`.
+        Angstrom; the neighbor list must reach :attr:`cutoff`. Where
+        :meth:`uses_geometry` holds (eager), ``geometry`` (positions, cells and
+        integer image shifts; :data:`~xnn.common.models.dispersion.EdgeGeometry`)
+        replaces ``edge_vec``: the recompute blocks form the edge vectors.
 
         Returns
         -------
@@ -894,57 +1002,75 @@ class DFTD3(ExactFloat64Constants, nn.Module, FastPathModule):
         """
         z = atomic_numbers
         n_atoms = z.shape[0]
+        geo = False
         if not torch.jit.is_scripting():
             # on a CPU the C++ kernels evaluate everything (differentiable once: not in a training step)
-            if (self.fast_active and not z.is_cuda and not (self.training and torch.is_grad_enabled())
-                    and self.cpu_kernels_apply(n_atoms)):
+            if self._cpu_route(n_atoms, z.is_cuda):
                 return self._evaluate_cpu(z, edge_index, edge_vec, batch, num_graphs)
+            geo = geometry is not None
         if bool((z > self.max_z).any()) or bool((z < 1).any()):
             raise ValueError("D3 reference data cover atomic numbers 1..103")
         if bool((self.nref[z] == 0).any()):
             raise ValueError("no D3 reference systems for an element of the input "
                              "(Z > 94 with references='2010'?)")
-        vec_au = edge_vec / self.bohr
-        r = torch.linalg.norm(vec_au, dim=-1)
+        if geo:
+            # the lengths for the cutoffs only: the blocks and the three-body edges form their own vectors
+            r = self._geometry_lengths(geometry, edge_index, batch, edge_vec.dtype)
+            vec_au = r.new_zeros((0, 3))
+        else:
+            vec_au = edge_vec / self.bohr
+            r = torch.linalg.norm(vec_au, dim=-1)
 
-        cn = self.coordination_numbers(z, edge_index, r, n_atoms)
+        blocks = False
+        if not torch.jit.is_scripting():
+            blocks = geo or self._pair_blocks(int(r.shape[0]))
+        if blocks:
+            cn = self._coordination_blocks(z, edge_index, r, n_atoms, geometry, batch)
+        else:
+            cn = self.coordination_numbers(z, edge_index, r, n_atoms)
         weights = self.reference_weights(z, cn)
         vectors = self._species_vectors(z, weights)
 
-        in_pair = r <= self.cutoff_pair / self.bohr
-        pair_index = edge_index[:, in_pair]
-        c6_edge = self.pair_c6(z, weights, vectors, pair_index[1], pair_index[0])
-        e2 = self.two_body_energy(z, pair_index, r[in_pair], c6_edge, n_atoms)
+        if blocks and self._fixed_damping():
+            e2 = self._two_body_blocks(z, edge_index, r, weights, vectors, n_atoms, geometry, batch)
+        else:
+            in_pair = r <= self.cutoff_pair / self.bohr
+            pair_index = edge_index[:, in_pair]
+            c6_edge = self.pair_c6(z, weights, vectors, pair_index[1], pair_index[0])
+            e2 = self.two_body_energy(z, pair_index, r[in_pair], c6_edge, n_atoms)
         node_energy = e2
         e3 = torch.zeros_like(e2)
 
         # the fast three-body kernels read the pair C6 from per-atom factors:
         # no dense matrix, and no limit on the atom count
         fast3 = False
+        kernels3 = False
         if not torch.jit.is_scripting():
-            fast3 = self.fast_active and bool(self.s9 != 0.0) and self._fast_three_body_allowed(z.is_cuda)
-        # on a GPU the fast three-body kernels need no dense C6 matrix; on a CPU the compiled
-        # tiles read it
-        dense = n_atoms <= 20000 and not (fast3 and z.is_cuda)
+            fast3 = (self.fast_active and bool(self.s9 != 0.0)
+                     and self._fast_three_body_allowed(z.is_cuda, n_atoms))
+            kernels3 = fast3 and (z.is_cuda or self._lanes_apply(n_atoms))
+        # the three-body kernels (Triton on a GPU, lanes on a CPU) need no dense C6 matrix; the
+        # compiled CPU tiles read it
+        dense = n_atoms <= 20000 and not kernels3
         c6_mat = (self.c6_matrix(z, weights, vectors) if dense
                   else torch.zeros((0, 0), dtype=r.dtype, device=r.device))
         if bool(self.s9 != 0.0):
-            if not dense and not (fast3 and z.is_cuda):
+            if not dense and not kernels3:
                 raise ValueError("the D3 three-body term needs the dense C6 matrix "
                                  "(more than 20000 atoms); set s9 = 0")
             in_triple = r <= self.cutoff_triple / self.bohr
-            if fast3 and not z.is_cuda:
-                e3 = self._three_body_cpu(z, edge_index[:, in_triple], vec_au[in_triple], r[in_triple],
-                                          c6_mat, n_atoms)
-            elif fast3:
-                e3 = self._three_body_fast(z, weights, vectors, edge_index[:, in_triple],
-                                           vec_au[in_triple], n_atoms)
-            elif self.checkpoint_triplets and not torch.jit.is_scripting():
-                e3 = self._three_body_chunked(z, edge_index[:, in_triple], vec_au[in_triple],
-                                              r[in_triple], c6_mat, n_atoms)
+            if geo:
+                ei_t, vec_t, r_t = self._geometry_subset(geometry, edge_index, in_triple, batch, edge_vec.dtype)
             else:
-                e3 = three_body_energy(z, edge_index[:, in_triple], vec_au[in_triple],
-                                       r[in_triple], c6_mat, self.rs9 * self.rvdw, self.s9,
+                ei_t, vec_t, r_t = edge_index[:, in_triple], vec_au[in_triple], r[in_triple]
+            if fast3 and not kernels3:
+                e3 = self._three_body_cpu(z, ei_t, vec_t, r_t, c6_mat, n_atoms)
+            elif fast3:
+                e3 = self._three_body_fast(z, weights, vectors, ei_t, vec_t, n_atoms)
+            elif self.checkpoint_triplets and not torch.jit.is_scripting():
+                e3 = self._three_body_chunked(z, ei_t, vec_t, r_t, c6_mat, n_atoms)
+            else:
+                e3 = three_body_energy(z, ei_t, vec_t, r_t, c6_mat, self.rs9 * self.rvdw, self.s9,
                                        (self.alp + 2.0) / 3.0, self.cutoff_triple / self.bohr,
                                        self.switch_width_triple / self.bohr, n_atoms)
             node_energy = node_energy + e3
@@ -973,7 +1099,8 @@ class DFTD3(ExactFloat64Constants, nn.Module, FastPathModule):
 
 _D3_KEYS = ("damping", "s6", "s8", "s9", "a1", "a2", "rs6", "rs8", "alp", "bet", "references",
             "cutoff_pair", "cutoff_triple", "cutoff_cn", "switch_width_pair",
-            "switch_width_triple", "trainable", "checkpoint_triplets", "triplet_chunk")
+            "switch_width_triple", "trainable", "checkpoint_triplets", "triplet_chunk",
+            "recompute_pairs")
 
 
 @register_model("d3")

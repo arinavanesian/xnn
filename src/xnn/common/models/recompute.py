@@ -24,13 +24,36 @@ mode either way.
 Memory is one block at every stage; the price is one extra evaluation of the
 block per order of differentiation. Third derivatives are not supported.
 Eager only: custom autograd functions do not script.
+
+A backward pass forms the gradients of the inputs it reaches only: the forces
+of a model in evaluation ask for the positions' gradients, not those of the
+parameters, although the parameters require gradients.
 """
 from __future__ import annotations
 
 from typing import Callable, Sequence
 
 import torch
-from torch import Tensor
+from torch import Tensor, nn
+
+
+def _nodes(tensors: Sequence[Tensor]) -> list:
+    """The autograd node of every input that requires a gradient (its gradient accumulator for a leaf)."""
+    return [torch.autograd.graph.get_gradient_edge(t).node if t.requires_grad else None for t in tensors]
+
+
+def _reached(nodes: Sequence, needs: Sequence[bool]) -> list:
+    """Which inputs the running backward pass asks a gradient of: those that need one and whose node it executes
+    (all of them where the engine does not tell)."""
+    out = []
+    for node, need in zip(nodes, needs):
+        if need:
+            try:
+                need = bool(torch._C._will_engine_execute_node(node))
+            except (AttributeError, RuntimeError):
+                pass
+        out.append(need)
+    return out
 
 
 def _expand(grads: Sequence, needs: Sequence[bool]):
@@ -69,9 +92,9 @@ class _RecomputeGrad(torch.autograd.Function):
     """
 
     @staticmethod
-    def forward(ctx, fn: Callable[..., Tensor], grad_fn, needs: Sequence[bool], grad_out: Tensor,
-                *tensors: Tensor):
-        ctx.fn, ctx.grad_fn, ctx.needs = fn, grad_fn, needs
+    def forward(ctx, fn: Callable[..., Tensor], grad_fn, needs: Sequence[bool], nodes: Sequence,
+                grad_out: Tensor, *tensors: Tensor):
+        ctx.fn, ctx.grad_fn, ctx.needs, ctx.nodes = fn, grad_fn, needs, nodes
         ctx.save_for_backward(grad_out, *tensors)
         if grad_fn is not None:
             with torch.no_grad():
@@ -86,26 +109,30 @@ class _RecomputeGrad(torch.autograd.Function):
     def backward(ctx, *cotangents: Tensor):
         grad_out, *tensors = ctx.saved_tensors
         fn, grad_fn, needs = ctx.fn, ctx.grad_fn, ctx.needs
+        # the inputs of this second backward: every input that requires a gradient and that it reaches (the
+        # parameters of a force loss, say), not only those of the first
+        reached = _reached(ctx.nodes, [t.requires_grad for t in tensors])
         with torch.enable_grad():
-            live = [t.detach().requires_grad_(need) for t, need in zip(tensors, needs)]
+            live = [t.detach().requires_grad_(need or more) for t, need, more in zip(tensors, needs, reached)]
             g_live = grad_out.detach().requires_grad_(True)
-            grads, wrt = _block_grads(fn, grad_fn, needs, g_live, live, True)
+            grads, _ = _block_grads(fn, grad_fn, needs, g_live, live, True)
             total = sum((g * c).sum() for g, c in zip(grads, cotangents) if g is not None)
+            wrt = [t for t, more in zip(live, reached) if more]
             if not torch.is_tensor(total) or not total.requires_grad:
                 second = [None] * (1 + len(wrt))
             else:
                 second = torch.autograd.grad(total, [g_live] + wrt, allow_unused=True)
         g_grad_out = second[0] if second[0] is not None else torch.zeros_like(grad_out)
         g_inputs = [torch.zeros_like(t) if g is None else g for g, t in zip(second[1:], wrt)]
-        return (None, None, None, g_grad_out, *_expand(g_inputs, needs))
+        return (None, None, None, None, g_grad_out, *_expand(g_inputs, reached))
 
 
 class _RecomputeBlock(torch.autograd.Function):
     """``fn(*tensors)`` evaluated without recording; gradients via :class:`_RecomputeGrad`."""
 
     @staticmethod
-    def forward(ctx, fn: Callable[..., Tensor], grad_fn, *tensors: Tensor) -> Tensor:
-        ctx.fn, ctx.grad_fn = fn, grad_fn
+    def forward(ctx, fn: Callable[..., Tensor], grad_fn, nodes: Sequence, *tensors: Tensor) -> Tensor:
+        ctx.fn, ctx.grad_fn, ctx.nodes = fn, grad_fn, nodes
         ctx.needs = [bool(t.requires_grad) for t in tensors]
         ctx.save_for_backward(*tensors)
         with torch.no_grad():
@@ -113,8 +140,9 @@ class _RecomputeBlock(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_out: Tensor):
-        grads = _RecomputeGrad.apply(ctx.fn, ctx.grad_fn, ctx.needs, grad_out, *ctx.saved_tensors)
-        return (None, None, *_expand(grads, ctx.needs))
+        needs = _reached(ctx.nodes, ctx.needs)
+        grads = _RecomputeGrad.apply(ctx.fn, ctx.grad_fn, needs, ctx.nodes, grad_out, *ctx.saved_tensors)
+        return (None, None, None, *_expand(grads, needs))
 
 
 def recompute(fn: Callable[..., Tensor], *tensors: Tensor, grad_fn=None) -> Tensor:
@@ -142,4 +170,31 @@ def recompute(fn: Callable[..., Tensor], *tensors: Tensor, grad_fn=None) -> Tens
     if not torch.is_grad_enabled() or not any(t.requires_grad for t in tensors):
         with torch.no_grad():
             return fn(*tensors)
-    return _RecomputeBlock.apply(fn, grad_fn, *tensors)
+    return _RecomputeBlock.apply(fn, grad_fn, _nodes(tensors), *tensors)
+
+
+def set_recompute_radial(model: nn.Module, recompute="auto") -> nn.Module:
+    """Choose when the radial networks of ``model`` recompute their hidden layers.
+
+    Parameters
+    ----------
+    model : torch.nn.Module
+        Any model; every module in it that declares ``radial_recompute`` is set
+        (the radial networks of MACE, NequIP and Allegro, the TensorNet filter
+        networks, the PaiNN filters, the pair sums of the ET layers).
+    recompute : bool or str
+        ``"auto"`` (default), ``True`` (whenever a gradient is needed) or
+        ``False`` (never); see :class:`~xnn.gnn.models.RadialNet`.
+
+    Returns
+    -------
+    torch.nn.Module
+        ``model``.
+    """
+    modes = {"auto": "auto", True: "on", False: "off"}
+    if recompute not in modes:
+        raise ValueError(f"recompute must be 'auto', True or False, got {recompute!r}")
+    for module in model.modules():
+        if getattr(type(module), "radial_recompute", False):
+            module.recompute = modes[recompute]
+    return model

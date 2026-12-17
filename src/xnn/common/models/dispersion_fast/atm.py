@@ -40,6 +40,10 @@ from the kernels here
 (:mod:`~xnn.common.models.dispersion_fast.atm_tangents`). Third derivatives
 and gradients with respect to the scalars and the damping table are not
 provided.
+
+On a CPU the same functions run the lane kernels of
+:mod:`~xnn.common.models.dispersion_fast.atm_lanes`, with the same triangles
+and derivatives.
 """
 from dataclasses import dataclass
 from typing import Optional
@@ -313,6 +317,7 @@ class TripletPlan:
     dst: Tensor         # (E,) int64 center of each sorted edge
     launches: list
     n_atoms: int
+    lanes: Optional[list] = None    # the programs of the CPU lane kernels, built on first use
 
 
 def plan_triplets(edge_index: Tensor, n_atoms: int) -> TripletPlan:
@@ -381,6 +386,9 @@ def _energies(vec: Tensor, fa: Tensor, fb: Tensor, plan: TripletPlan, consts: AT
               tangents: Optional[tuple] = None) -> Tensor:
     """The per-atom energies of the sorted edge vectors ``vec``; with ``tangents``
     (directions ``vec_t, fa_t, fb_t``) their derivative along those instead."""
+    if not vec.is_cuda:
+        from .atm_lanes import energies
+        return energies(vec, fa, fb, plan, consts, tangents)
     cst = _const_tensor(consts, vec)
     energy = torch.zeros(plan.n_atoms, dtype=vec.dtype, device=vec.device)
     table = consts.table.to(vec.dtype).contiguous()
@@ -415,6 +423,9 @@ def _gradients(vec: Tensor, fa: Tensor, fb: Tensor, go: Tensor, plan: TripletPla
     """The gradients of ``sum_a go_a E_a`` in the sorted edge vectors and both factor
     matrices; with ``tangents`` (directions ``vec_t, fa_t, fb_t``) the tangents of those
     gradients along them instead, a Hessian-vector product."""
+    if not vec.is_cuda:
+        from .atm_lanes import gradients
+        return gradients(vec, fa, fb, go, plan, consts, tangents)
     cst = _const_tensor(consts, vec)
     table = consts.table.to(vec.dtype).contiguous()
     g_vec = torch.zeros_like(vec)
@@ -443,13 +454,28 @@ def _gradients(vec: Tensor, fa: Tensor, fb: Tensor, go: Tensor, plan: TripletPla
     return g_vec_t, g_fa_t, g_fb_t
 
 
+def _scaled(unit: Optional[tuple], go: Tensor) -> Optional[tuple]:
+    """The gradients ``unit`` of the summed energy times the cotangent when every atom has the same one."""
+    if unit is None or go.numel() == 0 or not bool((go == go[0]).all()):
+        return None
+    g = go[0].to(unit[0].dtype)
+    return tuple(u * g for u in unit)
+
+
 class _ATMEnergy(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, edge_vec: Tensor, feat_a: Tensor, feat_b: Tensor, plan: TripletPlan,
                 consts: ATMConstants):
         vec = edge_vec.detach().index_select(0, plan.order).contiguous()
-        energy = _energies(vec, feat_a.detach().contiguous(), feat_b.detach().contiguous(), plan, consts)
+        fa, fb = feat_a.detach().contiguous(), feat_b.detach().contiguous()
+        ctx.unit = None
+        if not vec.is_cuda and any(ctx.needs_input_grad[:3]):
+            # on a CPU the gradient kernel also gives the energies: one pass, its gradients kept for the backward
+            from .atm_lanes import energies_and_gradients
+            energy, ctx.unit = energies_and_gradients(vec, fa, fb, plan, consts)
+        else:
+            energy = _energies(vec, fa, fb, plan, consts)
         ctx.save_for_backward(edge_vec, feat_a, feat_b)
         ctx.plan, ctx.consts = plan, consts
         return energy
@@ -461,13 +487,15 @@ class _ATMEnergy(torch.autograd.Function):
         if torch.is_grad_enabled():
             # a differentiable backward (create_graph): the gradient as a function of its own
             vec = edge_vec.index_select(0, plan.order)
-            g_vec, g_fa, g_fb = _ATMGrad.apply(vec, feat_a, feat_b, grad_energy, plan, consts)
+            g_vec, g_fa, g_fb = _ATMGrad.apply(vec, feat_a, feat_b, grad_energy, plan, consts, ctx.unit)
             return torch.zeros_like(edge_vec).index_copy(0, plan.order, g_vec), g_fa, g_fb, None, None
         with torch.no_grad():
             vec = edge_vec.detach().index_select(0, plan.order).contiguous()
             go = grad_energy.detach().to(vec.dtype).contiguous()
-            g_vec, g_fa, g_fb = _gradients(vec, feat_a.detach().contiguous(), feat_b.detach().contiguous(), go,
-                                           plan, consts)
+            grads = _scaled(ctx.unit, go)
+            if grads is None:
+                grads = _gradients(vec, feat_a.detach().contiguous(), feat_b.detach().contiguous(), go, plan, consts)
+            g_vec, g_fa, g_fb = grads
             grad_vec = torch.zeros_like(g_vec).index_copy_(0, plan.order, g_vec)
         return grad_vec.to(edge_vec.dtype), g_fa, g_fb, None, None
 
@@ -479,16 +507,21 @@ class _ATMGrad(torch.autograd.Function):
     Its Jacobian in the first three inputs is the Hessian of ``sum_a go_a E_a``
     (symmetric), so the backward is the gradient kernel's tangent along the incoming
     cotangents; the gradient with respect to ``go`` is the energy kernel's tangent
-    along them.
+    along them. ``unit``: the gradients of the summed energy where the forward pass
+    formed them (the result when all cotangents are equal).
     """
 
     @staticmethod
     def forward(ctx, vec: Tensor, feat_a: Tensor, feat_b: Tensor, go: Tensor, plan: TripletPlan,
-                consts: ATMConstants):
+                consts: ATMConstants, unit: Optional[tuple] = None):
         ctx.save_for_backward(vec, feat_a, feat_b, go)
         ctx.plan, ctx.consts = plan, consts
+        go = go.detach().to(vec.dtype).contiguous()
+        grads = _scaled(unit, go)
+        if grads is not None:
+            return grads
         return _gradients(vec.detach().contiguous(), feat_a.detach().contiguous(), feat_b.detach().contiguous(),
-                          go.detach().to(vec.dtype).contiguous(), plan, consts)
+                          go, plan, consts)
 
     @staticmethod
     @once_differentiable
@@ -506,12 +539,13 @@ class _ATMGrad(torch.autograd.Function):
         if need[3]:
             g_go = _energies(vec, fa, fb, plan, consts, dirs).to(go.dtype)
         return (h_vec if need[0] else None, h_fa if need[1] else None, h_fb if need[2] else None, g_go,
-                None, None)
+                None, None, None)
 
 
 def atm_energy(edge_index: Tensor, edge_vec: Tensor, feat_a: Tensor, feat_b: Tensor,
                consts: ATMConstants, n_atoms: int) -> Tensor:
-    """Per-atom ATM energies ``(N,)`` in hartree, with the Triton kernels.
+    """Per-atom ATM energies ``(N,)`` in hartree, with the Triton kernels (on a CPU their lane twins of
+    :mod:`~xnn.common.models.dispersion_fast.atm_lanes`).
 
     Differentiable twice in ``edge_vec``, ``feat_a`` and ``feat_b`` (forces,
     stress, and the second derivatives of a force loss).
