@@ -14,11 +14,14 @@ forces and Hirshfeld charges from FHI-aims (PBE):
 
 The data is read from extended XYZ copies in angstrom and eV: the molecules and
 ``au2_mgo_minima`` from the data repository of the CACE long-range paper (Kim, King, Zhong and
-Cheng, *Nat. Commun.* 2025; CC BY-NC 4.0), ``au2_mgo`` from the repository of
+Cheng, *Nat. Commun.* 2025), ``au2_mgo`` from the repository of
 the latent Ewald summation paper (Cheng, *npj Comput. Mater.* 2025).
 
 Notes
 -----
+* Both repositories distribute the files under CC BY-NC 4.0. The first
+  download writes a note naming that license beside the files and warns that
+  using the data means accepting it.
 * There is no official split (the paper split 90/10 at random), so the data
   comes as one ``"all"`` split.
 * The total charge of a structure is the sum of its Hirshfeld charges.
@@ -34,12 +37,15 @@ import numpy as np
 from ._download import download_file
 from .base import DatasetBuilder, register_dataset
 
-_SOURCES = {
-    "cace": "https://raw.githubusercontent.com/BingqingCheng/cace-lr-fit/"
-            "c009da6edf720b9302b7eadfe2a00b6694dfd70c/{path}",
-    "les": "https://raw.githubusercontent.com/ChengUCB/les_fit/"
-           "a886785caa4182a0effb95d95f0e402881adfc4d/{path}",
+#: source -> (repository, commit) the files are read from
+_REPOSITORIES = {
+    "cace": ("BingqingCheng/cace-lr-fit", "c009da6edf720b9302b7eadfe2a00b6694dfd70c"),
+    "les": ("ChengUCB/les_fit", "a886785caa4182a0effb95d95f0e402881adfc4d"),
 }
+_SOURCES = {key: f"https://raw.githubusercontent.com/{repo}/{commit}/{{path}}"
+            for key, (repo, commit) in _REPOSITORIES.items()}
+_LICENSE = "CC BY-NC 4.0"
+_LICENSE_URLS = ("https://creativecommons.org/licenses/by-nc/4.0/legalcode",)
 
 # system -> [(source, path in the repository, md5)]
 _FILES = {
@@ -120,7 +126,18 @@ class HDNNP4GBuilder(DatasetBuilder):
             local = download_file(_SOURCES[source].format(path=path),
                                   root / source / Path(path).name, md5, quiet=quiet)
             structures += _read_extxyz(local)
+        for source in {source for source, _, _ in _FILES[key]}:
+            _license_note(root / source, source)
         return structures if split == "all" else {"all": structures}
+
+
+def _license_note(folder: Path, source: str) -> None:
+    """Record the license of the downloaded files and warn about it the first time."""
+    from ...models.hub.provenance import write_license_note
+
+    repo, commit = _REPOSITORIES[source]
+    write_license_note(folder, repo, f"commit {commit[:7]}", f"https://github.com/{repo}",
+                       _LICENSE, _LICENSE_URLS, kind="data files")
 
 
 def _atomic_charges(atoms) -> np.ndarray:
