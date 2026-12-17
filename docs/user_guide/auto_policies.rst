@@ -253,11 +253,14 @@ A model with a D3, D4 or LES term chooses the implementation of each part
 separately. :func:`~xnn.common.models.fast.set_use_fast` sets all of them.
 
 - **D3 and D4** (:data:`xnn.common.models.dispersion_fast.AUTO_POLICY`,
+  :data:`xnn.common.models.dispersion_fast.AUTO_POLICY_LANES`,
   :data:`xnn.common.models.dispersion_fast.AUTO_POLICY_CPU_KERNELS`). Every
-  size on a GPU. On a CPU, the compiled three-body term runs from 5000 edges,
-  about 75 atoms. A standalone term evaluates a molecule of up to 2048 atoms,
-  or a batch of molecules of up to 256 atoms, in one compiled call at every
-  size. With the optional C++ kernels on, every size takes them.
+  size on a GPU. On a CPU, a term with the three-body term (``s9`` not zero)
+  also takes the fast paths at every size. Where xnn cannot build its CPU
+  kernels, they run from 5000 edges, about 75 atoms. A standalone term
+  evaluates a molecule of up to 2048 atoms, or a batch of molecules of up to
+  256 atoms, in one compiled call at every size. With the optional C++
+  kernels on, every size takes them.
 - **LES** (:data:`xnn.common.models.les.AUTO_POLICY`). This policy counts
   the atoms of each periodic structure. The fast reciprocal sum runs from 3000
   atoms, on every GPU and in both precisions.

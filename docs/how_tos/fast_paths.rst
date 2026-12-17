@@ -70,6 +70,11 @@ What to expect
     in the backward pass instead of storing them. In evaluation, MACE, NequIP,
     Allegro, PaiNN and TensorNet turn it on above one million edges. Pass
     ``True`` to turn it on at every size, which helps on a small GPU.
+  - The equivariant transformer (ET, also the correction of PM6-ML) recomputes
+    its pair terms in blocks when it evaluates more than about 30,000 pairs,
+    which is about 700 atoms of a liquid. Forces then need a small fraction of
+    the memory and run faster on a CPU. Training steps keep the plain pass
+    unless you call ``set_recompute_radial(model, True)``.
   - :func:`~xnn.gnn.models.set_message_blocks` splits the edges of MACE into
     blocks. In evaluation on a GPU, MACE does this on its own when its edge
     weights would not fit.
@@ -99,8 +104,8 @@ Most models run the reference on a CPU. The models below have a CPU fast path.
 - The first evaluation compiles, which takes 10 to 60 seconds. Later
   evaluations of any size reuse the compiled code.
 - A standalone D3 or D4 term takes it under ``"auto"`` for any molecule up to
-  2048 atoms. Cells and larger systems take it above about 75 atoms, up to
-  8192 atoms with the three-body term. A 2G HDNNP takes it at every size.
+  2048 atoms. Cells and larger systems take it above about 75 atoms. A 2G
+  HDNNP takes it at every size.
 - It covers evaluations only. A training step runs the reference. The outputs
   of a standalone D3 or D4 term and of a 2G HDNNP carry no autograd graph.
 - The compiled code keeps the thread count it was compiled with. Give runs with
