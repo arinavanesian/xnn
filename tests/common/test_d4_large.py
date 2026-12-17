@@ -226,8 +226,9 @@ def test_ewald_parameters():
 # ATM: checkpointed blocks vs the plain loop
 def test_checkpointed_triplets_match_plain_loop_and_script():
     pos, z = _molecule(80, seed=2, box=7.0)
-    plain = D4Dispersion(checkpoint_triplets=False, **MOL)
-    chunked = D4Dispersion(checkpoint_triplets=True, **MOL)
+    # the reference's triplet loops
+    plain = D4Dispersion(checkpoint_triplets=False, **MOL).set_use_fast(False)
+    chunked = D4Dispersion(checkpoint_triplets=True, **MOL).set_use_fast(False)
     a, b = _run(plain, pos, z), _run(chunked, pos, z)
     assert abs(float(a["energy_3body"] - b["energy_3body"])) < 1e-13
     assert torch.allclose(a["forces"], b["forces"], atol=1e-12, rtol=0)
@@ -250,8 +251,8 @@ def test_checkpointed_triplets_match_plain_loop_and_script():
                                             alpha_b=alpha, chunk=chunk)
         assert torch.allclose(ref, e_mat, atol=1e-15, rtol=0) and torch.allclose(ref, e_alpha, atol=1e-15, rtol=0)
     d3_cutoffs = dict(cutoff_pair=9.0, cutoff_triple=6.0, cutoff_cn=8.0)
-    d3a = _run(D3Dispersion(s9=1.0, checkpoint_triplets=False, **d3_cutoffs), pos, z)
-    d3b = _run(D3Dispersion(s9=1.0, checkpoint_triplets=True, **d3_cutoffs), pos, z)
+    d3a = _run(D3Dispersion(s9=1.0, checkpoint_triplets=False, **d3_cutoffs).set_use_fast(False), pos, z)
+    d3b = _run(D3Dispersion(s9=1.0, checkpoint_triplets=True, **d3_cutoffs).set_use_fast(False), pos, z)
     assert abs(float(d3a["energy_3body"] - d3b["energy_3body"])) < 1e-13
     assert torch.allclose(d3a["forces"], d3b["forces"], atol=1e-12, rtol=0)
 
@@ -278,8 +279,9 @@ def test_checkpointed_triplets_retain_no_block_state():
     """Only the neighbor list and per-atom sums survive the forward pass: the
     retained tensors must not scale with the triplet count."""
     pos, z = _molecule(80, seed=2, box=7.0)
-    plain = D4Dispersion(checkpoint_triplets=False, **MOL)
-    chunked = D4Dispersion(checkpoint_triplets=True, **MOL)
+    # the reference's triplet loops (the fast paths keep no triplet state either)
+    plain = D4Dispersion(checkpoint_triplets=False, **MOL).set_use_fast(False)
+    chunked = D4Dispersion(checkpoint_triplets=True, **MOL).set_use_fast(False)
     g = _graph(pos, z, plain.cutoff)
     g.pos.requires_grad_(True)
     n_edges = int(g.edge_index.shape[1])
@@ -384,7 +386,7 @@ def test_training_mode_retains_only_inputs():
     pos, z = _molecule(80, seed=2, box=7.0)
     kept, counts = {}, None
     for chunked in (False, True):
-        m = ForceStressOutput(D4Dispersion(checkpoint_triplets=chunked, **MOL))
+        m = ForceStressOutput(D4Dispersion(checkpoint_triplets=chunked, **MOL).set_use_fast(False))
         m.train()
         g = _graph(pos, z, m.cutoff)
         out = m(g)                                       # forward + first backward, graph kept
@@ -419,6 +421,31 @@ def test_recompute_pairs_match_plain_two_body_in_training_mode():
     # the exported head pins the plain path
     from xnn.common.deploy.torchscript import _DispersionHead
     assert _DispersionHead(D4Dispersion(**MOL).term).term.recompute_pairs is False
+
+
+@pytest.mark.parametrize("regime", ["dense", "large"])
+def test_coordination_blocks_match_the_plain_pass_in_training_mode(regime, monkeypatch):
+    """Coordination numbers in recompute blocks of edges equal the plain pass on a cell (the large regime with its
+    EEQ real-space sum in recompute blocks too, and the three-body term): energies, forces, stress and the
+    force-loss gradients of the positions and the damping parameters."""
+    from xnn.common.models import d4 as d4_module
+    pos, z, cell = _crystal(40, seed=4, L=8.0)
+    options = dict(s9=0.0) if regime == "dense" else dict(cutoff_eeq=11.0)
+    res = {}
+    for size in (1 << 40, 211):
+        monkeypatch.setattr(d4_module, "PAIR_BLOCK", size)
+        monkeypatch.setattr(d4_module, "PAIR_BLOCKS_FROM", size)
+        monkeypatch.setattr(eeq, "EDGE_CHUNK", size)
+        m = D4Dispersion(trainable=True, regime=regime, **options, **PER).set_use_fast(False)
+        out = ForceStressOutput(m, compute_stress=True)(_graph(pos, z, m.cutoff, cell))
+        res[size] = [out[k].detach() for k in ("energy", "forces", "stress")]
+        g = _graph(pos, z, m.cutoff, cell)
+        out = ForceStressOutput(m).train()(g)
+        out["forces"].square().sum().backward()
+        res[size] += [g.pos.grad, m.term.s8.grad]
+    assert g.edge_index.shape[1] > 2 * 211
+    for a, b in zip(res[1 << 40], res[211]):
+        assert torch.allclose(a, b, rtol=1e-11, atol=1e-13)
 
 
 @pytest.mark.parametrize("L", [7.0, 11.0])

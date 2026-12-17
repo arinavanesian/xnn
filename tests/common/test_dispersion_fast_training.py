@@ -6,8 +6,9 @@ generated tangent kernels (``atm_tangents``). Checked here: ``gradgradcheck`` of
 of D3 (two matrices) and D4 (one shared), Hessian-vector products and the
 parameter gradients of a force loss against the reference three-body term, and
 the force-loss gradients of a small model with a D3 or D4 term between the fast
-path and the reference in training mode. All need a GPU: the ATM kernels loop
-over a runtime factor count, which Triton's interpreter does not run.
+path and the reference in training mode. Each runs on a GPU (the Triton kernels;
+Triton's interpreter does not run their loop over a runtime factor count) and on
+a CPU (their lane twins, ``atm_lanes``).
 """
 import copy
 
@@ -15,13 +16,29 @@ import numpy as np
 import pytest
 import torch
 
+from xnn.common import cpu_kernels
 from xnn.common.models import ForceStressOutput, fast
 from xnn.common.models.dispersion import DispersionCorrection, three_body_energy_chunked
 from xnn.common.models.dispersion_fast import supported
 
 GPU = torch.cuda.is_available() and supported(torch.device("cuda"), torch.float64)
-DEVICE = "cuda"
-needs_gpu = pytest.mark.skipif(not GPU, reason="needs CUDA and Triton")
+DEVICES = [pytest.param("cpu", marks=pytest.mark.skipif(not cpu_kernels.available(),
+                                                        reason="CPU kernels do not build here")),
+           pytest.param("cuda", marks=pytest.mark.skipif(not GPU, reason="needs CUDA and Triton"))]
+
+
+
+@pytest.fixture(autouse=True, params=["dense", "factor"])
+def lane_form(request, monkeypatch):
+    """The CPU lanes reading the dense C6 matrix, or the factor rows (their form above the dense lanes'
+    buffers); GPU tests run once."""
+    if request.param == "factor":
+        if "cuda" in request.node.name:
+            pytest.skip("the factor form is a CPU form")
+        from xnn.common.models import dispersion_fast
+        monkeypatch.setattr(dispersion_fast, "LANE_BUFFER_BYTES", 0)
+    return request.param
+
 
 CUTOFF, WIDTH = 6.0, 2.5         # bohr: most pairs of the systems below lie in the switching window
 ALP3 = 16.0 / 3.0
@@ -119,16 +136,16 @@ def _energies(use_fast, method, periodic, dtype, device, sharp=False):
 
 
 # the kernels' second derivatives
-@needs_gpu
+@pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize("periodic", [False, True])
 @pytest.mark.parametrize("method", ["d4", "d3"])
-def test_atm_gradgradcheck(method, periodic):
+def test_atm_gradgradcheck(method, periodic, device):
     """Second derivatives of the kernels against finite differences of their gradient
     (edge vectors, factors and the per-atom cotangents), float64."""
     from xnn.common.models.dispersion_fast.atm import atm_energy
-    pos, z, edge_index, off = _system(periodic, torch.float64, DEVICE)
+    pos, z, edge_index, off = _system(periodic, torch.float64, device)
     vec = (pos[edge_index[0]] - pos[edge_index[1]] + off).detach().requires_grad_(True)
-    fa, fb = _features(method, pos, z, edge_index, torch.tensor(1.0, dtype=torch.float64, device=DEVICE))
+    fa, fb = _features(method, pos, z, edge_index, torch.tensor(1.0, dtype=torch.float64, device=device))
     fa, fb = fa.detach().requires_grad_(True), fb.detach().requires_grad_(True)
     consts = _consts(z, torch.float64)
     n = pos.shape[0]
@@ -144,17 +161,27 @@ def test_atm_gradgradcheck(method, periodic):
     assert torch.autograd.gradgradcheck(fn, inputs, eps=1e-6, atol=1e-9, rtol=1e-6, nondet_tol=1e-12)
 
 
-@needs_gpu
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("periodic", [False, True])
+def test_atm_energies_without_gradients(periodic, device):
+    """The energy kernel alone (no input needs a gradient) gives the reference's per-atom energies."""
+    with torch.no_grad():
+        e = _energies(True, "d3", periodic, torch.float64, device)[0]
+        ref = _energies(False, "d3", periodic, torch.float64, device)[0]
+    assert float(ref.abs().max()) > 0 and _rel(e, ref) < 1e-12
+
+
+@pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize("sharp", [False, True])
 @pytest.mark.parametrize("periodic", [False, True])
 @pytest.mark.parametrize("method", ["d4", "d3"])
-def test_atm_second_derivatives_match_the_reference(method, periodic, sharp):
+def test_atm_second_derivatives_match_the_reference(method, periodic, sharp, device):
     """Energies, forces, a Hessian-vector product (random probe: the forces sum to
     zero, so a uniform one gives Hv = 0) and the parameter gradients of a force
     loss, kernels against the reference three-body term, float64."""
     out = {}
     for use_fast in (False, True):
-        e, pos, scale, weights = _energies(use_fast, method, periodic, torch.float64, DEVICE, sharp)
+        e, pos, scale, weights = _energies(use_fast, method, periodic, torch.float64, device, sharp)
         energy = (e * weights).sum()
         forces = -torch.autograd.grad(energy, pos, create_graph=True)[0]
         probe = torch.randn(forces.shape, generator=torch.Generator().manual_seed(0),
@@ -167,6 +194,43 @@ def test_atm_second_derivatives_match_the_reference(method, periodic, sharp):
         err = _rel(out[True][key], ref)
         print(f"atm {method} periodic={periodic} sharp={sharp} {key}: {err:.2e}")
         assert err < 1e-10, key
+
+
+@pytest.mark.skipif(not cpu_kernels.available(), reason="CPU kernels do not build here")
+def test_lanes_on_fewer_threads_with_freed_buffers(monkeypatch, lane_form):
+    """CPU lanes capped below the session's threads by their buffer budget, their buffers freed after every
+    launch, give the reference's forces and Hessian-vector product, and leave the thread count as it was."""
+    from xnn.common.models import dispersion_fast
+    from xnn.common.models.dispersion_fast import atm_lanes
+    if lane_form == "factor":
+        pytest.skip("the dense lanes' thread budget")
+    threads = torch.get_num_threads()
+    torch.set_num_threads(4)
+    try:
+        n = _system(True, torch.float64, "cpu")[0].shape[0]
+        # the gradient kernel on two threads, its tangent on one
+        monkeypatch.setattr(dispersion_fast, "LANE_BUFFER_BYTES", 8 * n * n * 2)
+        monkeypatch.setattr(atm_lanes, "KEEP_BYTES", 0)
+        # the dense lanes on fewer threads (the autograd path takes the factor lanes there; the direct paths
+        # take these)
+        monkeypatch.setattr(atm_lanes, "_dense", lambda n_atoms: True)
+        calls = []
+        original = atm_lanes._run
+        monkeypatch.setattr(atm_lanes, "_run", lambda *a, **k: calls.append(1) or original(*a, **k))
+        out = {}
+        for use_fast in (False, True, True):
+            e, pos, _, weights = _energies(use_fast, "d3", True, torch.float64, "cpu")
+            forces = -torch.autograd.grad((e * weights).sum(), pos, create_graph=True)[0]
+            probe = torch.randn(forces.shape, generator=torch.Generator().manual_seed(0), dtype=forces.dtype)
+            hv = torch.autograd.grad((forces * probe).sum(), pos)[0]
+            out.setdefault(use_fast, []).append((forces, hv))
+            assert torch.get_num_threads() == 4
+        assert calls
+        ref = out[False][0]
+        for forces, hv in out[True]:
+            assert _rel(forces, ref[0]) < 1e-10 and _rel(hv, ref[1]) < 1e-10
+    finally:
+        torch.set_num_threads(threads)
 
 
 # a model with a dispersion term, training mode
@@ -203,10 +267,10 @@ def _count_grad_kernels(monkeypatch):
     return calls
 
 
-@needs_gpu
+@pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize("dtype,tol", [(torch.float64, 1e-10), (torch.float32, 5e-5)])
 @pytest.mark.parametrize("method", ["d4", "d3"])
-def test_model_force_loss_gradients(method, dtype, tol, monkeypatch):
+def test_model_force_loss_gradients(method, dtype, tol, device, monkeypatch):
     """A small MACE with a D3 or D4 term in training mode: the parameter gradients of
     an energy and force loss, the fast three-body term against the reference,
     relative to the largest gradient."""
@@ -220,11 +284,11 @@ def test_model_force_loss_gradients(method, dtype, tol, monkeypatch):
     torch.set_default_dtype(torch.float64)
     try:
         torch.manual_seed(0)
-        model = ForceStressOutput(build_model(cfg.model), compute_stress=True).to(device="cuda", dtype=dtype)
+        model = ForceStressOutput(build_model(cfg.model), compute_stress=True).to(device=device, dtype=dtype)
     finally:
         torch.set_default_dtype(old)
     model.train()
-    graph = structure_to_graph(_water_cell(dtype), model.model.cutoff, device="cuda")
+    graph = structure_to_graph(_water_cell(dtype), model.model.cutoff, device=device)
     calls = _count_grad_kernels(monkeypatch)
     grads = {}
     for use_fast in (False, True):
@@ -241,21 +305,21 @@ def test_model_force_loss_gradients(method, dtype, tol, monkeypatch):
     assert worst < tol
 
 
-@needs_gpu
+@pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize("dtype,tol", [(torch.float64, 1e-10), (torch.float32, 5e-5)])
 @pytest.mark.parametrize("method", ["d4", "d3"])
-def test_training_mode_hessian_vector_products(method, dtype, tol, monkeypatch):
+def test_training_mode_hessian_vector_products(method, dtype, tol, device, monkeypatch):
     """A D3 / D4 term alone in training mode: forces and a Hessian-vector product with
     a random probe, the fast path against the reference."""
     from xnn.common.data import structure_to_graph
     from xnn.common.models import D3Dispersion, D4Dispersion
     cls = D4Dispersion if method == "d4" else D3Dispersion
-    disp = cls(**OPTIONS, **(D4_ONLY if method == "d4" else {})).to(device="cuda", dtype=dtype).train()
+    disp = cls(**OPTIONS, **(D4_ONLY if method == "d4" else {})).to(device=device, dtype=dtype).train()
     calls = _count_grad_kernels(monkeypatch)
     out = {}
     for use_fast in (False, True):
         fast.set_use_fast(disp, use_fast)
-        graph = structure_to_graph(_water_cell(dtype), disp.cutoff, device="cuda")
+        graph = structure_to_graph(_water_cell(dtype), disp.cutoff, device=device)
         graph.pos.requires_grad_(True)
         res = disp(graph)
         assert disp.term.fast_active is use_fast

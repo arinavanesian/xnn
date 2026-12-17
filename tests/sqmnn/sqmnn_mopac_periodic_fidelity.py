@@ -15,12 +15,18 @@ reported gradients are listed beside them. An argument that is not a method sele
 contains it. MOPAC is an external oracle only. The last line printed is the
 worst deviation of each quantity.
 
+MOPAC counts some integrals of an atom with its own images twice, in its
+Cartesian frame, so its energy of a cell changes when the crystal is rotated.
+xnn counts them once. The comparisons take MOPAC's count
+(:func:`mopac_own_count`) and hold for cells whose axes lie along x, y and z.
+
 The argument ``references`` compares xnn with stored MOPAC heats of formation
 of small cells instead (:func:`references`), one group per convention of
 MOPAC's periodic sums, and needs no MOPAC run.
 """
 from __future__ import annotations
 
+import contextlib
 import itertools
 import os
 import re
@@ -36,7 +42,7 @@ from xnn.common.data import collate, structure_to_graph
 from xnn.common.data.elements import atomic_number
 from xnn.common.models import ForceStressOutput
 from xnn.sqmnn.common.constants import EV_TO_KCAL
-from xnn.sqmnn.models import PM3, PM6, PM6ORG, PM7
+from xnn.sqmnn.models import PM3, PM6, PM6ORG, PM7, periodic
 from xnn.sqmnn.models.nddo import TIGHT_TOL_DENSITY, TIGHT_TOL_ENERGY
 
 METHODS = {"PM3": PM3, "PM6": PM6, "PM6-ORG": PM6ORG, "PM7": PM7}
@@ -181,6 +187,24 @@ def tv_gradients(tv: np.ndarray, xyz: np.ndarray, gradients: np.ndarray, strain_
     return np.linalg.pinv(tv.T) @ rest
 
 
+def _mopac_own_integrals(W):
+    """MOPAC's count of the integrals of atoms with their own images: those ``(mu nu|la si)`` of two different
+    orbitals on each side twice."""
+    off = 1.0 - torch.eye(W.shape[1], dtype=W.dtype, device=W.device)
+    return (W + W.permute(0, 3, 4, 1, 2)) * (1.0 + off[:, :, None, None] * off[None, None, :, :])
+
+
+@contextlib.contextmanager
+def mopac_own_count():
+    """xnn's real-space sums with MOPAC's count of the integrals of an atom with its own images."""
+    saved = periodic._own_integrals
+    periodic._own_integrals = _mopac_own_integrals
+    try:
+        yield
+    finally:
+        periodic._own_integrals = saved
+
+
 def run_xnn(model, symbols, xyz, cell, pbc):
     """The same quantities from xnn (kcal/mol, kcal/mol/Angstrom, e)."""
     s = {"pos": torch.as_tensor(np.asarray(xyz, dtype=np.float64)),
@@ -230,6 +254,11 @@ def compare(method: str, names=(), verbose: bool = True, differences=None, **opt
     their names, ``options`` go to the model). ``differences`` compares the gradients with central differences
     of MOPAC's energy (default: for the methods of :data:`FD_GRADIENTS`); the deviations from the gradients
     MOPAC reports are the ``reported_`` entries either way."""
+    with mopac_own_count():
+        return _compare(method, names, verbose, differences, **options)
+
+
+def _compare(method, names, verbose, differences, **options) -> dict:
     model = METHODS[method](**TIGHT, **options)
     worst = {"hof": 0.0, "gradients": 0.0, "tv_gradients": 0.0, "charges": 0.0, "reported_gradients": 0.0,
              "reported_tv_gradients": 0.0}
@@ -520,6 +549,11 @@ def _xnn_hof(model, symbols, xyz, cell=None, pbc=None) -> float:
 def check_references(method: str, names=(), verbose: bool = True, **options) -> float:
     """Worst deviation (kcal/mol) of xnn from the stored MOPAC results of :func:`references` for one method,
     without a MOPAC run (``names`` selects cells by parts of their names, ``options`` go to the model)."""
+    with mopac_own_count():
+        return _check_references(method, names, verbose, **options)
+
+
+def _check_references(method, names, verbose, **options) -> float:
     model = METHODS[method](**TIGHT, **options)
     worst = 0.0
     for name, symbols, xyz, cell, pbc, kind, values in references():

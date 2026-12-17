@@ -884,7 +884,7 @@ def test_filter_networks_recompute(monkeypatch):
     import torch.utils.checkpoint
 
     import xnn.gnn.models.tensornet as tn
-    from xnn.gnn.models.blocks import set_recompute_radial
+    from xnn.gnn.models import set_recompute_radial
     real, calls = torch.utils.checkpoint.checkpoint, []
 
     def counting(*args, **kwargs):

@@ -371,6 +371,78 @@ def test_attention_weights():
     assert torch.isfinite(torch.stack(weights)).all()
 
 
+# recomputed pair sums
+
+@pytest.mark.parametrize("options", [{}, {"neighbor_embedding": False, "distance_influence": "keys",
+                                         "vector_cutoff": False},
+                                     {"distance_influence": "values", "radial_basis": "bessel"}])
+def test_recomputed_pair_sums_match_the_plain_pass(options, monkeypatch):
+    """The pair sums in recompute blocks (radial basis, cutoff and filters formed per block) give the plain pass's
+    energies, forces and stress, and in training mode the gradients of a force loss in every parameter (the
+    trainable radial basis included), for a cell and a batch."""
+    from xnn.trfnn.models import et
+    monkeypatch.setattr(et, "PAIR_BLOCK", 5)
+    core = _small(trainable_rbf=True, **options)
+    model = ForceStressOutput(core, compute_stress=True)
+    for periodic in (True, False):
+        g = (_graph(n=8, periodic=True, cell=4.0) if periodic
+             else collate([_graph(n=6, seed=1), _graph(n=7, seed=2)]))
+        keys = ["energy", "node_energy", "forces"] + ["stress"] * periodic
+        results = []
+        for mode in ("off", "on"):
+            core.recompute = mode
+            evaluated = model.eval()(g)
+            out = model.train()(g)
+            loss = out["forces"].square().sum() + out["energy"].sum()
+            grads = torch.autograd.grad(loss, list(core.parameters()), allow_unused=True)
+            results.append(({k: evaluated[k].detach() for k in keys}, grads))
+        (plain, plain_grads), (blocks, block_grads) = results
+
+        def close(a, b, tol):
+            return float((a - b).abs().max()) <= tol * max(1.0, float(a.abs().max()))
+        for key in keys:
+            assert close(plain[key], blocks[key], 1e-12), key
+        for (name, _), a, b in zip(core.named_parameters(), plain_grads, block_grads):
+            assert (a is None) == (b is None), name
+            if a is not None:
+                assert close(a, b, 1e-11), name
+
+
+def test_recompute_auto_takes_large_evaluations(monkeypatch):
+    """``recompute="auto"`` blocks the pair sums in evaluation mode and without gradients from
+    RECOMPUTE_MIN_PAIRS pairs, not in a training step; ``set_recompute_radial`` sets it, and the fast layers
+    never block."""
+    from xnn.gnn.models import set_recompute_radial
+    from xnn.trfnn.models import et
+    calls = []
+    original = et.EquivariantTransformer._representation_blocks
+    monkeypatch.setattr(et.EquivariantTransformer, "_representation_blocks",
+                        lambda self, *a: calls.append(1) or original(self, *a))
+    model = _small()
+    g = _graph(n=6)
+    pairs = g.num_edges + g.num_nodes
+    monkeypatch.setattr(et, "RECOMPUTE_MIN_PAIRS", pairs)
+    wrapped = ForceStressOutput(model)
+    wrapped.eval()(g)
+    with torch.no_grad():
+        model.train()(g)
+    assert len(calls) == 2
+    wrapped.train()(g)
+    assert len(calls) == 2
+    monkeypatch.setattr(et, "RECOMPUTE_MIN_PAIRS", pairs + 1)
+    wrapped.eval()(g)
+    assert len(calls) == 2
+    set_recompute_radial(model, True)
+    assert model.recompute == "on"
+    wrapped.train()(g)
+    assert len(calls) == 3
+    model.layers[0].fast_active = True
+    assert not model._use_blocks(pairs)
+    model.layers[0].fast_active = False
+    set_recompute_radial(model, False)
+    assert not model._use_blocks(10 ** 9)
+
+
 # deployment
 
 def test_scriptable_and_lammps_export(tmp_path):

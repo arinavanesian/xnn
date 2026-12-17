@@ -550,6 +550,39 @@ def test_hdnnp4g_dataset_reader(tmp_path):
         load_dataset("hdnnp4g", split="train", cache_dir=tmp_path)
 
 
+def test_hdnnp4g_license_note(tmp_path, monkeypatch):
+    """The first load writes a license note beside each source's files and warns once."""
+    import warnings
+
+    from ase import Atoms
+    from ase.calculators.singlepoint import SinglePointCalculator
+    from ase.io import write
+
+    from xnn.common.data import load_dataset
+    from xnn.common.data.hub import hdnnp4g
+    from xnn.common.models.hub.provenance import NOTE, ParameterLicenseWarning
+
+    def fake_download(url, dest, md5, quiet=False):
+        mol = Atoms("NaCl", positions=[[0, 0, 0], [2.4, 0, 0]])
+        mol.arrays["charge"] = np.array([0.9, 0.1])
+        mol.calc = SinglePointCalculator(mol, energy=-1.0, forces=np.zeros((2, 3)))
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        write(dest, mol, format="extxyz")
+        return dest
+
+    monkeypatch.setattr(hdnnp4g, "download_file", fake_download)
+    with pytest.warns(ParameterLicenseWarning, match="CC BY-NC 4.0"):
+        assert len(load_dataset("hdnnp4g", system="nacl", split="all", cache_dir=tmp_path)) == 1
+    note = (tmp_path / "hdnnp4g" / "raw" / "cace" / NOTE).read_text()
+    assert "BingqingCheng/cace-lr-fit commit c009da6" in note and "by-nc/4.0" in note
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", ParameterLicenseWarning)
+        load_dataset("hdnnp4g", system="nacl", split="all", cache_dir=tmp_path)
+    with pytest.warns(ParameterLicenseWarning, match="ChengUCB/les_fit"):
+        load_dataset("hdnnp4g", system="au2_mgo", split="all", cache_dir=tmp_path)
+    assert (tmp_path / "hdnnp4g" / "raw" / "les" / NOTE).exists()
+
+
 def test_runner_feature_order():
     """Type, cutoff radius and kind, parameters, then elements (fluorine sorts last)."""
     cos, tanh = {"kind": "cosine", "r_cut": 8.0}, {"kind": "tanh", "r_cut": 8.0}
