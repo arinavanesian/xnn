@@ -27,3 +27,4 @@ ignore:
   - "src/xnn/ffnn/models/reaxff_tangents.py"
   - "src/xnn/ffnn/models/amoeba_ladders.py"
   - "src/xnn/common/models/dispersion_fast/atm_tangents.py"
+  - "src/xnn/common/models/dispersion_fast/atm_lanes_tangents.py"

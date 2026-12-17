@@ -173,6 +173,7 @@ omit = [
     "*/xnn/ffnn/models/gfnff_tangents.py",
     "*/xnn/ffnn/models/amoeba_ladders.py",
     "*/xnn/common/models/dispersion_fast/atm_tangents.py",
+    "*/xnn/common/models/dispersion_fast/atm_lanes_tangents.py",
 ]
 
 [tool.coverage.report]
